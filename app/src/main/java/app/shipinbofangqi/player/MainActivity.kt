@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -329,6 +330,9 @@ fun AppRoot(
 
     var tab by remember { mutableStateOf(Tab.VIDEO) }
     var videoSub by remember { mutableStateOf(VideoSubTab.ALL) }
+    // 只有用户主动点「隐私空间」分类才生成自动指纹请求；处理过的请求不再重复弹。
+    var vaultAutoUnlockRequest by remember { mutableIntStateOf(0) }
+    var handledVaultAutoUnlockRequest by remember { mutableIntStateOf(0) }
     var browserOpen by remember { mutableStateOf(false) }
     var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var loading by remember { mutableStateOf(!demo) }
@@ -341,6 +345,17 @@ fun AppRoot(
     var settingsGroup by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
+
+    // 隐私空间一解锁就把旧版普通记录里的进度迁进加密清单，并删明文标题记录。
+    val vaultUnlocked = Vault.unlocked.value
+    LaunchedEffect(vaultUnlocked) {
+        if (vaultUnlocked && !demo) {
+            val legacy = store.vaultProgressRecords()
+            if (legacy.isNotEmpty() && Vault.importLegacyProgress(context, legacy)) {
+                store.removeProgressRecords(legacy.map { it.item.id }.toSet())
+            }
+        }
+    }
 
     // 应用锁只管视频页和视频播放
     val videoLocked = (settings.appLockEnabled && !videoUnlocked && !demo) ||
@@ -495,7 +510,15 @@ fun AppRoot(
             activity = activity,
             store = store,
             request = playRequest!!,
-            onExit = { playRequest = null },
+            onExit = {
+                if (playRequest?.queue?.any {
+                        it.uriString.startsWith("vault://")
+                    } == true
+                ) {
+                    Vault.endPlaybackSession()
+                }
+                playRequest = null
+            },
             onExpectExternalUi = onExpectExternalUi,
         )
         return
@@ -511,9 +534,11 @@ fun AppRoot(
                 Toast.makeText(
                     context,
                     when {
-                        added > 0 && skipped > 0 -> "已添加 $added 个，跳过重复的 $skipped 个"
-                        added > 0 -> "已添加 $added 个下载任务"
-                        else -> "这 $skipped 个已经下过或在列表里，跳过了"
+                        added > 0 && skipped > 0 ->
+                            "已添加到下载 $added 个，$skipped 个已在列表跳过"
+                        added > 0 -> "已添加到下载"
+                        skipped > 0 -> "已在下载列表，跳过"
+                        else -> "没添加成功，链接读不了"
                     },
                     Toast.LENGTH_SHORT,
                 ).show()
@@ -660,6 +685,12 @@ fun AppRoot(
                                     ) {
                                         Vault.lock()
                                     }
+                                    if (sub == VideoSubTab.VAULT &&
+                                        (videoSub != VideoSubTab.VAULT ||
+                                            !Vault.unlocked.value)
+                                    ) {
+                                        vaultAutoUnlockRequest++
+                                    }
                                     videoSub = sub
                                     folderDetail = null
                                 },
@@ -685,7 +716,21 @@ fun AppRoot(
                             sub == VideoSubTab.VAULT -> VaultTab(
                                 store = store,
                                 demo = demo,
+                                active = tab == Tab.VIDEO &&
+                                    videoSub == VideoSubTab.VAULT &&
+                                    playRequest == null && !browserOpen,
+                                autoUnlockRequest = vaultAutoUnlockRequest,
+                                handledAutoUnlockRequest =
+                                    handledVaultAutoUnlockRequest,
+                                onAutoUnlockHandled = { request ->
+                                    if (request > handledVaultAutoUnlockRequest) {
+                                        handledVaultAutoUnlockRequest = request
+                                    }
+                                },
                                 onPlayVideo = { entry ->
+                                    // 先开播放会话：离开隐私空间页触发的锁定
+                                    // 不能在播放中途销毁钥匙
+                                    Vault.beginPlaybackSession()
                                     playRequest = PlayRequest(
                                         listOf(
                                             VideoItem(

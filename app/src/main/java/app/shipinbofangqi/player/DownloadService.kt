@@ -157,7 +157,16 @@ class DownloadService : Service() {
                 TaskStore.update(current, persistNow = true)
             }
         } catch (e: Exception) {
-            if (TaskStore.byId(task.id) == null) return
+            val current = TaskStore.byId(task.id) ?: return
+            // 用户已经点了暂停/取消：失败多半是断网停下来的结果，
+            // 别再自动重试把状态改回去
+            if (current.status == TaskStatus.PAUSED ||
+                current.status == TaskStatus.CANCELLED
+            ) {
+                current.speedBps = 0
+                TaskStore.update(current, persistNow = true)
+                return
+            }
             val autoRetry = prefs().getBoolean("auto_retry", true)
             if (autoRetry && task.retryCount < 60) {
                 task.retryCount += 1

@@ -226,23 +226,6 @@ class BrowserLogicTest {
         assertTrue(browserHttpErrorMessage(418).contains("418"))
     }
 
-    // ---- 页面缩放 ----
-
-    @Test
-    fun textZoom_clampAndStep() {
-        assertEquals(50, clampBrowserTextZoom(10))
-        assertEquals(200, clampBrowserTextZoom(500))
-        assertEquals(100, clampBrowserTextZoom(100))
-        assertEquals(110, stepBrowserTextZoom(100, 1))
-        assertEquals(90, stepBrowserTextZoom(100, -1))
-        assertEquals(200, stepBrowserTextZoom(200, 1))
-        assertEquals(50, stepBrowserTextZoom(50, -1))
-        // 非整十的值先对齐
-        assertEquals(110, stepBrowserTextZoom(105, 1))
-        assertEquals(100, stepBrowserTextZoom(105, -1))
-        assertEquals(125, stepBrowserTextZoom(125, 0))
-    }
-
     // ---- 广告域名（扩充后）----
 
     @Test

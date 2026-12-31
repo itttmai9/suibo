@@ -41,7 +41,6 @@ object MusicPrefs {
     const val FILE = "music"
     const val KEY_SHUFFLE = "shuffle"
     const val KEY_LOOP = "loop"
-    const val KEY_SPEED = "speed"
     const val KEY_SORT = "sort"
     const val KEY_LYRICS_PREFER_LRC = "lyrics_prefer_lrc"
     const val KEY_REMEMBER_QUEUE = "remember_queue"
@@ -54,8 +53,7 @@ object MusicPrefs {
     const val KEY_EQ_ENABLED = "eq_enabled"
     const val KEY_EQ_PRESET = "eq_preset"
     const val KEY_EQ_LEVELS = "eq_levels"
-    /** 用户自己填过的倍速 / 定时分钟数，下次打开时预填（倍速本身存在 KEY_SPEED）。 */
-    const val KEY_CUSTOM_SPEED = "custom_speed"
+    /** 用户自己填过的定时分钟数，下次打开时预填。 */
     const val KEY_CUSTOM_SLEEP_MINUTES = "custom_sleep_minutes"
 
     fun prefs(context: Context) =
@@ -462,8 +460,6 @@ object MusicEngine {
         private set
     var loopMode by mutableStateOf(LoopMode.LIST)
         private set
-    var speed by mutableStateOf(1.0f)
-        private set
     /** 定时关闭截止时间（System.currentTimeMillis），0 = 没开。 */
     var sleepDeadlineMs by mutableLongStateOf(0L)
         private set
@@ -585,7 +581,8 @@ object MusicEngine {
         loopMode = LoopMode.entries.firstOrNull {
             it.name == prefs.getString(MusicPrefs.KEY_LOOP, LoopMode.LIST.name)
         } ?: LoopMode.LIST
-        speed = clampSpeed(prefs.getFloat(MusicPrefs.KEY_SPEED, 1.0f))
+        // 播放速度已删，固定 1.0：旧版本存的倍速直接清掉，不再生效
+        prefs.edit().remove("speed").remove("custom_speed").apply()
         EqualizerController.init(context)
     }
 
@@ -608,7 +605,7 @@ object MusicEngine {
         exo.addListener(listener)
         exo.shuffleModeEnabled = shuffle
         exo.repeatMode = repeatModeOf(loopMode)
-        exo.setPlaybackSpeed(speed)
+        exo.setPlaybackSpeed(1.0f) // 音乐固定 1.0 倍速
         player = exo
         if (exo.audioSessionId != 0 && exo.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
             EqualizerController.attach(exo.audioSessionId)
@@ -859,15 +856,6 @@ object MusicEngine {
             LoopMode.SINGLE -> LoopMode.OFF
         }
         setLoopMode(context, next)
-    }
-
-    fun setSpeed(context: Context, value: Float) {
-        runOnMain {
-            init(context)
-            speed = clampSpeed(value)
-            MusicPrefs.prefs(context).edit().putFloat(MusicPrefs.KEY_SPEED, speed).apply()
-            player?.setPlaybackSpeed(speed)
-        }
     }
 
     /** 定时关闭：minutes<=0 取消，最多 600 分钟；afterCurrent=true 表示播完这首停。 */

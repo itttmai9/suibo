@@ -82,7 +82,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -108,6 +107,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
@@ -151,13 +151,14 @@ import org.json.JSONObject
  * 顶栏后退/前进 + 地址栏（网址/搜索合一、书签/历史/搜索引擎联想、
  * https 安全锁、刷新/停止、加载进度）；底栏主页/书签/嗅探（带数量）/
  * 标签（蓝徽标）/菜单（书签、历史、下载、页内查找、电脑版、无痕、
- * 页面缩放、分享、复制、收藏、设置）。
+ * 分享、复制、收藏、设置）。
  * 多标签 WebView 存在 BrowserSession 里切换不丢，普通标签的网址
  * 持久化、重启后恢复；书签可改标题/长按管理，历史按时间分组可搜索；
- * 页内查找高亮+计数，文字缩放和手势缩放真生效，电脑版即时切换；
+ * 页内查找高亮+计数，手势缩放真生效（页面文字大小固定默认 100%），电脑版即时切换；
  * 广告域名拦截 + 自动弹窗拦截（用户点开的新窗口开新标签）；
- * 网页触发下载先弹确认（可选存入隐私空间），嗅探保留类型/大小档位/
- * 自定义范围/搜索/排序，一键只下筛选结果；油猴脚本注入和
+ * 网页触发下载先弹确认（可选存入隐私空间），嗅探可按类型多选/
+ * 自填大小与分辨率范围/搜索/排序自由组合筛选（带缩略图，视频可
+ * 在线播放），一键只下筛选结果；油猴脚本注入和
  * videodl:// 转任务保留（Scripts.kt）。
  *
  * 无痕的限度（如实说明）：Android WebView 所有标签共用一个 CookieManager，
@@ -193,6 +194,8 @@ internal class BrowserTabState(val incognito: Boolean) {
     var findActive by mutableIntStateOf(0)
     var findTotal by mutableIntStateOf(0)
     val sniffItems: SnapshotStateList<SniffItem> = mutableStateListOf()
+    /** 当前页封面（og:image/poster），同页嗅探到的视频共用做缩略图。 */
+    var pagePosterUrl: String = ""
     var webView: WebView? = null
     var contextWrapper: MutableContextWrapper? = null
     var bridge: GmBridge? = null
@@ -228,19 +231,10 @@ internal object BrowserSession {
     val history: SnapshotStateList<BrowserHistoryEntry> = mutableStateListOf()
     var engine by mutableStateOf(BrowserSearchEngine.BAIDU)
     var adBlock by mutableStateOf(true)
-    // 嗅探筛选里记住的选择（自定义大小、大小档位、排序方向）
-    var sniffSizePreset by mutableStateOf(SniffSizePreset.ALL)
-    var sniffCustomMinMb by mutableStateOf("")
-    var sniffCustomMaxMb by mutableStateOf("")
-    var sniffSortDescending by mutableStateOf(true)
+    // 嗅探筛选里记住的选择（类型多选、自填大小/分辨率范围、排序）
+    var sniffFilter by mutableStateOf(SniffFilter())
     var desktopDefault by mutableStateOf(false)
-    /** 页面文字缩放（百分比）。和 Store.settings.browserTextZoom 双向同步，
-     *  BrowserTab 负责对齐；这里是浏览器实际用的那份。 */
-    var textZoom by mutableIntStateOf(100)
-    /** textZoom 是不是从浏览器自己的存档里读出来的（区分"没设过"）。 */
-    var textZoomFromPrefs: Boolean = false
-        private set
-    /** 手势缩放（双指放大页面）开关。 */
+    /** 手势缩放（双指放大页面）开关。页面文字大小不再提供设置，固定默认 100%。 */
     var gestureZoom by mutableStateOf(true)
     var fullscreenView by mutableStateOf<View?>(null)
     var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -265,15 +259,32 @@ internal object BrowserSession {
             .getSharedPreferences(BROWSER_PREFS, Context.MODE_PRIVATE)
         engine = BrowserSearchEngine.fromKey(prefs.getString("engine", null))
         adBlock = prefs.getBoolean("ad_block", true)
-        sniffSizePreset = SniffSizePreset.fromKey(prefs.getString("sniff_size_preset", null))
-        sniffCustomMinMb = prefs.getString("sniff_custom_min_mb", "") ?: ""
-        sniffCustomMaxMb = prefs.getString("sniff_custom_max_mb", "") ?: ""
-        sniffSortDescending = prefs.getBoolean("sniff_sort_descending", true)
+        sniffFilter = SniffFilter(
+            kinds = (prefs.getString("sniff_kinds", "") ?: "")
+                .split(',')
+                .mapNotNull { name ->
+                    SniffKind.entries.firstOrNull { it.name == name.trim() }
+                }
+                .toSet(),
+            // 老版本的自定义大小接着用；老固定档位直接忽略
+            minMbText = prefs.getString(
+                "sniff_min_mb", prefs.getString("sniff_custom_min_mb", ""),
+            ) ?: "",
+            maxMbText = prefs.getString(
+                "sniff_max_mb", prefs.getString("sniff_custom_max_mb", ""),
+            ) ?: "",
+            minWidthText = prefs.getString("sniff_min_width", "") ?: "",
+            maxWidthText = prefs.getString("sniff_max_width", "") ?: "",
+            minHeightText = prefs.getString("sniff_min_height", "") ?: "",
+            maxHeightText = prefs.getString("sniff_max_height", "") ?: "",
+            sort = SniffSort.fromKey(prefs.getString("sniff_sort", null)),
+            sortDescending = prefs.getBoolean("sniff_sort_descending", true),
+        )
         desktopDefault = prefs.getBoolean("desktop_default", false)
         gestureZoom = prefs.getBoolean("gesture_zoom", true)
-        if (prefs.contains("text_zoom")) {
-            textZoom = clampBrowserTextZoom(prefs.getInt("text_zoom", 100))
-            textZoomFromPrefs = true
+        // 老版本的页面文字大小（text_zoom）直接忽略并清掉，恢复默认 100%
+        if (prefs.contains("text_zoom") || prefs.contains("sniff_size_preset")) {
+            prefs.edit().remove("text_zoom").remove("sniff_size_preset").apply()
         }
         val bookmarkJson = prefs.getString("bookmarks", null)
         if (bookmarkJson != null) {
@@ -334,19 +345,7 @@ internal object BrowserSession {
             ?.putBoolean("ad_block", adBlock)
             ?.putBoolean("desktop_default", desktopDefault)
             ?.putBoolean("gesture_zoom", gestureZoom)
-            ?.putInt("text_zoom", textZoom)
             ?.apply()
-    }
-
-    /** 改文字缩放：存下来并马上应用到所有已打开的标签。 */
-    fun updateTextZoom(zoom: Int) {
-        val next = clampBrowserTextZoom(zoom)
-        textZoom = next
-        textZoomFromPrefs = true
-        saveSettings()
-        tabs.forEach { tab ->
-            runCatching { tab.webView?.settings?.textZoom = next }
-        }
     }
 
     /** 改手势缩放开关：存下来并马上应用到所有已打开的标签。 */
@@ -356,21 +355,19 @@ internal object BrowserSession {
         tabs.forEach { tab -> tab.webView?.let { applyZoomSettings(it) } }
     }
 
-    fun saveSniffFilterPrefs(
-        preset: SniffSizePreset,
-        customMinMb: String,
-        customMaxMb: String,
-        sortDescending: Boolean,
-    ) {
-        sniffSizePreset = preset
-        sniffCustomMinMb = customMinMb
-        sniffCustomMaxMb = customMaxMb
-        sniffSortDescending = sortDescending
+    fun saveSniffFilterPrefs(filter: SniffFilter) {
+        sniffFilter = filter
         prefs()?.edit()
-            ?.putString("sniff_size_preset", preset.key)
-            ?.putString("sniff_custom_min_mb", customMinMb)
-            ?.putString("sniff_custom_max_mb", customMaxMb)
-            ?.putBoolean("sniff_sort_descending", sortDescending)
+            ?.putString("sniff_kinds", filter.kinds.joinToString(",") { it.name })
+            ?.putString("sniff_min_mb", filter.minMbText)
+            ?.putString("sniff_max_mb", filter.maxMbText)
+            ?.putString("sniff_min_width", filter.minWidthText)
+            ?.putString("sniff_max_width", filter.maxWidthText)
+            ?.putString("sniff_min_height", filter.minHeightText)
+            ?.putString("sniff_max_height", filter.maxHeightText)
+            ?.putString("sniff_sort", filter.sort.key)
+            ?.putBoolean("sniff_sort_descending", filter.sortDescending)
+            ?.remove("sniff_size_preset")
             ?.apply()
     }
 
@@ -625,8 +622,15 @@ private fun browserLoad(tab: BrowserTabState, url: String) {
     BrowserSession.saveTabs()
 }
 
-private fun addSniffItem(tab: BrowserTabState, item: SniffItem) {
-    // 只能在主线程改列表
+private fun addSniffItem(tab: BrowserTabState, rawItem: SniffItem) {
+    // 只能在主线程改列表。网络拦截到的视频没有封面，用当前页封面补上
+    val item = if (rawItem.kind == SniffKind.VIDEO && rawItem.posterUrl.isEmpty() &&
+        tab.pagePosterUrl.isNotEmpty()
+    ) {
+        rawItem.copy(posterUrl = tab.pagePosterUrl)
+    } else {
+        rawItem
+    }
     val key = normalizeSniffUrl(item.url)
     val index = tab.sniffItems.indexOfFirst { normalizeSniffUrl(it.url) == key }
     if (index < 0) {
@@ -640,6 +644,7 @@ private fun addSniffItem(tab: BrowserTabState, item: SniffItem) {
             referer = old.referer.ifEmpty { item.referer },
             width = if (old.width > 0) old.width else item.width,
             height = if (old.height > 0) old.height else item.height,
+            posterUrl = old.posterUrl.ifEmpty { item.posterUrl },
         )
         if (merged != old) tab.sniffItems[index] = merged
     }
@@ -649,15 +654,28 @@ private fun addSniffItem(tab: BrowserTabState, item: SniffItem) {
 private const val SNIFF_SCAN_JS = """
 (function(){
   var out=[]; var seen={};
-  function add(url,kind,w,h){
+  function add(url,kind,w,h,poster){
     if(!url || typeof url!=='string') return;
     if(url.indexOf('http://')!==0 && url.indexOf('https://')!==0) return;
-    if(seen[url]) return; seen[url]=1;
-    out.push({url:url,kind:kind||'',w:w||0,h:h||0});
+    if(seen[url]){
+      if(poster){ for(var i=0;i<out.length;i++){ if(out[i].url===url && !out[i].poster) out[i].poster=poster; } }
+      return;
+    }
+    seen[url]=1;
+    out.push({url:url,kind:kind||'',w:w||0,h:h||0,poster:poster||''});
   }
+  var og='';
   try{
+    var ogEl=document.querySelector('meta[property="og:image:secure_url"],meta[property="og:image"],meta[name="twitter:image"],meta[name="twitter:image:src"],link[rel="image_src"]');
+    if(ogEl) og=ogEl.getAttribute('content')||ogEl.getAttribute('href')||'';
+    if(og){ try{ og=new URL(og,location.href).href; }catch(e){} }
+    if(!og){
+      var v0=document.querySelector('video[poster]');
+      if(v0 && v0.poster) og=v0.poster;
+    }
     document.querySelectorAll('video').forEach(function(v){
-      add(v.currentSrc||v.src,'video',v.videoWidth||0,v.videoHeight||0);
+      var poster=v.poster||og||'';
+      add(v.currentSrc||v.src,'video',v.videoWidth||0,v.videoHeight||0,poster);
       if(v.poster) add(v.poster,'image',0,0);
     });
     document.querySelectorAll('audio').forEach(function(a){ add(a.currentSrc||a.src,'audio',0,0); });
@@ -674,7 +692,7 @@ private const val SNIFF_SCAN_JS = """
       performance.getEntriesByType('resource').forEach(function(e){ add(e.name,'',0,0); });
     }
   }catch(e){}
-  return JSON.stringify(out);
+  return JSON.stringify({poster:og,items:out});
 })()
 """
 
@@ -687,7 +705,21 @@ private fun runSniffScan(tab: BrowserTabState) {
             runCatching {
                 // evaluateJavascript 返回的是 JSON 编码的字符串
                 val jsonText = JSONArray("[$result]").optString(0)
-                val arr = JSONArray(jsonText)
+                val root = JSONObject(jsonText)
+                val pagePoster = root.optString("poster").takeIf {
+                    it.startsWith("http://", true) || it.startsWith("https://", true)
+                } ?: ""
+                if (pagePoster.isNotEmpty() && pagePoster != tab.pagePosterUrl) {
+                    tab.pagePosterUrl = pagePoster
+                    // 已经嗅探到、还没封面的视频补上页面封面
+                    for (i in tab.sniffItems.indices) {
+                        val old = tab.sniffItems[i]
+                        if (old.kind == SniffKind.VIDEO && old.posterUrl.isEmpty()) {
+                            tab.sniffItems[i] = old.copy(posterUrl = pagePoster)
+                        }
+                    }
+                }
+                val arr = root.optJSONArray("items") ?: JSONArray()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val url = o.optString("url")
@@ -698,6 +730,7 @@ private fun runSniffScan(tab: BrowserTabState) {
                         "image" -> "image/*"
                         else -> ""
                     }
+                    val poster = o.optString("poster")
                     val item = makeSniffItem(
                         url = url,
                         mimeHint = if (mimeHint.endsWith("/*")) "" else mimeHint,
@@ -705,6 +738,7 @@ private fun runSniffScan(tab: BrowserTabState) {
                         referer = tab.url,
                         width = o.optInt("w"),
                         height = o.optInt("h"),
+                        posterUrl = poster,
                     ) ?: run {
                         // 元素类型明确但扩展名认不出的（无扩展名直链）也收下
                         val kind = when (kindHint) {
@@ -725,6 +759,10 @@ private fun runSniffScan(tab: BrowserTabState) {
                                 referer = tab.url,
                                 width = o.optInt("w"),
                                 height = o.optInt("h"),
+                                posterUrl = poster.takeIf {
+                                    it.startsWith("http://", true) ||
+                                        it.startsWith("https://", true)
+                                } ?: "",
                             )
                         } else {
                             null
@@ -794,7 +832,7 @@ private fun applyDesktopMode(tab: BrowserTabState) {
     settings.loadWithOverviewMode = true
 }
 
-/** 手势缩放开关应用到某个 WebView（关掉时双指放大没反应，文字缩放照常）。 */
+/** 手势缩放开关应用到某个 WebView（关掉时双指放大没反应）。 */
 private fun applyZoomSettings(webView: WebView) {
     with(webView.settings) {
         setSupportZoom(BrowserSession.gestureZoom)
@@ -839,8 +877,8 @@ private fun createBrowserWebView(context: Context, tab: BrowserTabState): WebVie
         }
         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         saveFormData = !tab.incognito
-        // 文字缩放真生效（设置里的百分比），不是写死的 100
-        textZoom = BrowserSession.textZoom
+        // 页面文字大小固定默认 100%，不再提供设置（老存档值忽略）
+        textZoom = 100
     }
     applyZoomSettings(webView)
     // 记住登录：普通标签收 cookie 并在页面加载完 flush 落盘；
@@ -933,6 +971,7 @@ private fun createBrowserWebView(context: Context, tab: BrowserTabState): WebVie
                 if (pageKey != tab.sniffPageUrl.substringBefore('#')) {
                     tab.sniffPageUrl = url
                     tab.sniffItems.clear()
+                    tab.pagePosterUrl = ""
                     tab.injectedScripts.clear()
                 }
             }
@@ -1267,7 +1306,7 @@ private fun buildSniffTasks(
             title = title,
             // page 填直链本身，避免同页多个资源被当成重复任务跳过
             page = item.url,
-            thumb = if (item.kind == SniffKind.IMAGE) item.url else "",
+            thumb = if (item.kind == SniffKind.IMAGE) item.url else item.posterUrl,
             directUrl = item.url,
             kind = item.kind.taskKind,
             mimeType = item.mimeType,
@@ -1365,11 +1404,12 @@ private fun demoSniffItems(): List<SniffItem> = listOf(
         url = "https://example.com/video/movie-1080p.mp4",
         kind = SniffKind.VIDEO, mimeType = "video/mp4",
         sizeBytes = 134_217_728, qualityHint = "1080p", fileName = "movie-1080p.mp4",
+        width = 1920, height = 1080, posterUrl = "https://example.com/img/poster.jpg",
     ),
     SniffItem(
         url = "https://example.com/hls/master.m3u8",
         kind = SniffKind.VIDEO, mimeType = "application/vnd.apple.mpegurl",
-        qualityHint = "分片流", fileName = "master.m3u8",
+        qualityHint = "分片流", fileName = "master.m3u8", width = 1280, height = 720,
     ),
     SniffItem(
         url = "https://example.com/video/movie-720p.mp4",
@@ -1419,9 +1459,8 @@ internal fun withoutDefaultSearchBookmarks(
     bookmarks: List<BrowserBookmark>,
 ): List<BrowserBookmark> = bookmarks.filterNot { isDefaultSearchBookmark(it) }
 
-// ---- 嗅探列表筛选（纯逻辑，可单测）----
-
-private const val SNIFF_MB_BYTES = 1024L * 1024L
+// ---- 嗅探列表：类型名 / 缩略图 / 在线播放 ----
+// 筛选纯逻辑在 Sniff.kt（SniffFilter / filterSniffItems），这里只有界面要用的。
 
 /** 嗅探类型在界面上的名字（音频叫音乐，和音乐页一致）。 */
 internal fun sniffKindDisplayLabel(kind: SniffKind): String = when (kind) {
@@ -1431,214 +1470,414 @@ internal fun sniffKindDisplayLabel(kind: SniffKind): String = when (kind) {
     SniffKind.FILE -> "其他"
 }
 
-/**
- * 大小档位。范围含下限、不含上限：10MB 整算进「10–100MB」，
- * 100MB 整算进「100–500MB」，500MB 整算进「500MB以上」，不重叠。
- * CUSTOM 的范围由自定义输入决定，这里的上下限不用。
- */
-internal enum class SniffSizePreset(
-    val label: String,
-    val key: String,
-    val minBytes: Long?,
-    val maxBytes: Long?,
-) {
-    ALL("全部大小", "all", null, null),
-    UNDER_10_MB("10MB以下", "under10", null, 10L * SNIFF_MB_BYTES - 1),
-    FROM_10_TO_100_MB("10–100MB", "10to100", 10L * SNIFF_MB_BYTES, 100L * SNIFF_MB_BYTES - 1),
-    FROM_100_TO_500_MB("100–500MB", "100to500", 100L * SNIFF_MB_BYTES, 500L * SNIFF_MB_BYTES - 1),
-    OVER_500_MB("500MB以上", "over500", 500L * SNIFF_MB_BYTES, null),
-    CUSTOM("自定义", "custom", null, null),
-    ;
-
-    companion object {
-        fun fromKey(key: String?): SniffSizePreset =
-            entries.firstOrNull { it.key == key } ?: ALL
-    }
-}
-
-/** 自定义大小解析结果：error 不为空表示填得不对（界面提示，筛选先按全部大小）。 */
-internal data class SniffCustomSize(
-    val minBytes: Long?,
-    val maxBytes: Long?,
-    val error: String?,
-)
-
-/**
- * 解析自定义最小/最大（MB，可填小数，空表示不限）。
- * 填错（不是数字、负数、最小比最大还大、两个都空）不崩，
- * 返回 error 说明，调用方按全部大小显示并把提示给用户看。
- * 自定义范围含两头：填 10 到 100，100MB 整也算在内。
- */
-internal fun parseSniffCustomSizeMb(minText: String, maxText: String): SniffCustomSize {
-    fun parseOne(text: String, which: String): Pair<Long?, String?> {
-        val cleaned = text.trim()
-        if (cleaned.isEmpty()) return null to null
-        val mb = cleaned.toDoubleOrNull()
-            ?: return null to "${which}要填数字，比如 10 或 1.5"
-        if (mb.isNaN() || mb.isInfinite() || mb < 0) {
-            return null to "${which}不能是负数"
-        }
-        if (mb > 1_000_000.0) return null to "${which}填得太大了"
-        return Math.round(mb * SNIFF_MB_BYTES) to null
-    }
-    val (minBytes, minError) = parseOne(minText, "最小大小")
-    if (minError != null) return SniffCustomSize(null, null, minError)
-    val (maxBytes, maxError) = parseOne(maxText, "最大大小")
-    if (maxError != null) return SniffCustomSize(null, null, maxError)
-    if (minBytes == null && maxBytes == null) {
-        return SniffCustomSize(null, null, "填一个最小或最大大小，或者选上面的档位")
-    }
-    if (minBytes != null && maxBytes != null && minBytes > maxBytes) {
-        return SniffCustomSize(null, null, "最小大小比最大大小还大，换过来填")
-    }
-    return SniffCustomSize(minBytes, maxBytes, null)
-}
-
-/** 一条资源的大小：先用资源自带的，再用后来补查到的；都不知道返回 -1。 */
-internal fun sniffItemSizeBytes(item: SniffItem, sizes: Map<String, Long>): Long = when {
-    item.sizeBytes > 0 -> item.sizeBytes
-    (sizes[item.url] ?: -1L) > 0 -> sizes.getValue(item.url)
-    else -> -1L
-}
-
-/** 搜索词对不对得上：文件名、链接、类型、清晰度、所在网站都算。 */
-internal fun sniffItemMatchesQuery(item: SniffItem, query: String): Boolean {
-    val q = query.trim().lowercase()
-    if (q.isEmpty()) return true
-    return item.fileName.lowercase().contains(q) ||
-        item.url.lowercase().contains(q) ||
-        sniffKindDisplayLabel(item.kind).contains(q) ||
-        item.kind.label.contains(q) ||
-        item.qualityHint.lowercase().contains(q) ||
-        sniffUrlHost(item.url).contains(q)
+/** 缩略图地址：图片用原图，视频用页面 poster/封面，其余没有。 */
+internal fun sniffThumbUrl(item: SniffItem): String = when (item.kind) {
+    SniffKind.IMAGE -> item.url
+    SniffKind.VIDEO -> item.posterUrl
+    else -> ""
 }
 
 /**
- * 筛选结果。matched 是大小对得上的（或没选大小时的全部），
- * unknownSize 是大小还不知道的：选了具体大小范围时它们不被藏起来，
- * 单独一组排在最后；没选大小时 unknownSize 为空、它们混在 matched
- * 末尾（按大小排时大小未知的永远排最后，两个方向都一样）。
+ * 缩略图加载：带 Referer/Cookie/UA 拉图，降采样到小图再缓存。
+ * 异步、限并发，失败返回 null（界面显示类型图标），不卡列表不崩。
  */
-internal data class SniffFilterOutcome(
-    val matched: List<SniffItem>,
-    val unknownSize: List<SniffItem>,
-    val sizeRestricted: Boolean,
-) {
-    /** 界面上真正显示的全部（一键下载就下这些）。 */
-    val shown: List<SniffItem> get() = matched + unknownSize
-}
+private object SniffThumbLoader {
+    // 按位图实际字节数算缓存大小，上限约 8MB
+    private val cache = object :
+        android.util.LruCache<String, android.graphics.Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: android.graphics.Bitmap): Int =
+            value.byteCount
+    }
+    private val failed = mutableSetOf<String>()
+    private val semaphore = java.util.concurrent.Semaphore(4)
 
-/**
- * 嗅探列表筛选：类型 + 大小（档位或自定义）+ 搜索词一起生效，
- * 再按大小排序。纯函数，不读界面状态，方便单测。
- * 自定义填错时按全部大小处理（不藏东西），错误提示由
- * parseSniffCustomSizeMb 单独拿。
- */
-internal fun filterSniffItems(
-    items: List<SniffItem>,
-    sizes: Map<String, Long> = emptyMap(),
-    kind: SniffKind? = null,
-    sizePreset: SniffSizePreset = SniffSizePreset.ALL,
-    customMinMbText: String = "",
-    customMaxMbText: String = "",
-    query: String = "",
-    sortDescending: Boolean = true,
-): SniffFilterOutcome {
-    val (minBytes: Long?, maxBytes: Long?, sizeRestricted: Boolean) =
-        when (sizePreset) {
-        SniffSizePreset.ALL -> Triple(null, null, false)
-        SniffSizePreset.CUSTOM -> {
-            val custom = parseSniffCustomSizeMb(customMinMbText, customMaxMbText)
-            if (custom.error != null) {
-                Triple(null, null, false)
-            } else {
-                Triple(custom.minBytes, custom.maxBytes, true)
+    suspend fun load(item: SniffItem): android.graphics.Bitmap? {
+        val url = sniffThumbUrl(item)
+        if (url.isEmpty()) return null
+        cache.get(url)?.let { return it }
+        synchronized(failed) { if (url in failed) return null }
+        return withContext(Dispatchers.IO) {
+            semaphore.acquire()
+            try {
+                cache.get(url)?.let { return@withContext it }
+                val bitmap = runCatching { fetchThumb(item, url) }.getOrNull()
+                if (bitmap != null) {
+                    cache.put(url, bitmap)
+                } else {
+                    synchronized(failed) {
+                        if (failed.size > 300) failed.clear()
+                        failed += url
+                    }
+                }
+                bitmap
+            } finally {
+                semaphore.release()
             }
         }
-        else -> Triple(sizePreset.minBytes, sizePreset.maxBytes, true)
     }
-    val byTypeAndQuery = items.filter { item ->
-        (kind == null || item.kind == kind) && sniffItemMatchesQuery(item, query)
-    }
-    fun sizeOf(item: SniffItem): Long = sniffItemSizeBytes(item, sizes)
-    fun byName(a: SniffItem, b: SniffItem): Int {
-        val byFile = a.fileName.lowercase().compareTo(b.fileName.lowercase())
-        return if (byFile != 0) byFile else a.url.compareTo(b.url)
-    }
-    val bySize = Comparator<SniffItem> { a, b ->
-        val sizeA = sizeOf(a)
-        val sizeB = sizeOf(b)
-        when {
-            // 大小未知的永远排最后
-            sizeA < 0 && sizeB < 0 -> byName(a, b)
-            sizeA < 0 -> 1
-            sizeB < 0 -> -1
-            sizeA != sizeB ->
-                if (sortDescending) sizeB.compareTo(sizeA) else sizeA.compareTo(sizeB)
-            else -> byName(a, b)
+
+    private fun fetchThumb(item: SniffItem, url: String): android.graphics.Bitmap? {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 6000
+            readTimeout = 8000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", sniffRequestUserAgent(item))
+            val referer = item.referer.ifEmpty { item.pageUrl }
+            if (referer.isNotEmpty()) setRequestProperty("Referer", referer)
+            runCatching { CookieManager.getInstance().getCookie(url) }
+                .getOrNull()?.takeIf { it.isNotEmpty() }
+                ?.let { setRequestProperty("Cookie", it) }
+        }
+        try {
+            if (conn.responseCode !in 200..299) return null
+            // 原图可能很大：最多读 12MB，超了就放弃缩略图
+            val bytes = conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(32 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > 12 * 1024 * 1024) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+            val bounds = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 160 &&
+                bounds.outHeight / (sample * 2) >= 120
+            ) {
+                sample *= 2
+            }
+            val options = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            return android.graphics.BitmapFactory
+                .decodeByteArray(bytes, 0, bytes.size, options)
+        } finally {
+            conn.disconnect()
         }
     }
-    if (!sizeRestricted) {
-        return SniffFilterOutcome(
-            matched = byTypeAndQuery.sortedWith(bySize),
-            unknownSize = emptyList(),
-            sizeRestricted = false,
-        )
+}
+
+/** 嗅探请求用的 UA：跟当前标签的电脑版/手机版一致，取不到用手机版。 */
+private fun sniffRequestUserAgent(item: SniffItem): String {
+    val tab = BrowserSession.activeTab()
+    val webView = tab?.webView
+    if (webView != null) {
+        runCatching { webView.settings.userAgentString }
+            .getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
     }
-    val matched = byTypeAndQuery.filter { item ->
-        val size = sizeOf(item)
-        size >= 0 &&
-            (minBytes == null || size >= minBytes) &&
-            (maxBytes == null || size <= maxBytes)
-    }.sortedWith(bySize)
-    val unknown = byTypeAndQuery
-        .filter { sizeOf(it) < 0 }
-        .sortedWith(Comparator { a, b -> byName(a, b) })
-    return SniffFilterOutcome(matched, unknown, sizeRestricted = true)
+    return if (tab?.desktop == true) {
+        DESKTOP_UA
+    } else {
+        BrowserSession.appContext?.let { mobileUserAgent(it) }
+            ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36"
+    }
 }
 
 /**
- * 类型标签上的个数：按当前大小+搜索条件算（点哪个类型会显示几个），
- * 大小未知也算在内，因为它们会显示出来。key 为 null 是「全部」。
+ * 在线播放的本地代理：播放器请求 http://127.0.0.1:端口/令牌/...，
+ * 代理转发到真实地址并带上 Cookie/Referer/UA。m3u8 的分片/子列表/
+ * 密钥地址会被改写成代理地址，所以每个分片都带请求头；
+ * 普通视频透传 Range，拖进度能定位。只监听本机，令牌随机；
+ * 会话保留最近几个，退出后从「继续观看」回来还能接着播。
+ * 这样不用改播放器本身就能带请求头流式播。
  */
-internal fun sniffTypeCounts(
-    items: List<SniffItem>,
-    sizes: Map<String, Long> = emptyMap(),
-    sizePreset: SniffSizePreset = SniffSizePreset.ALL,
-    customMinMbText: String = "",
-    customMaxMbText: String = "",
-    query: String = "",
-): Map<SniffKind?, Int> {
-    val counts = mutableMapOf<SniffKind?, Int>()
-    val kinds = listOf<SniffKind?>(null) + SniffKind.entries
-    for (kind in kinds) {
-        counts[kind] = filterSniffItems(
-            items = items,
-            sizes = sizes,
-            kind = kind,
-            sizePreset = sizePreset,
-            customMinMbText = customMinMbText,
-            customMaxMbText = customMaxMbText,
-            query = query,
-        ).shown.size
+private object SniffPlayProxy {
+    private class Session(
+        val referer: String,
+        val userAgent: String,
+        val cookieFor: (String) -> String,
+    )
+
+    private val sessions = java.util.concurrent.ConcurrentHashMap<String, Session>()
+    private var serverSocket: java.net.ServerSocket? = null
+    private var port: Int = 0
+    private val executor = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "sniff-play-proxy").apply { isDaemon = true }
     }
-    return counts
+
+    /** 开一个播放会话，返回给播放器的本地地址。 */
+    @Synchronized
+    fun start(item: SniffItem): String {
+        ensureServer()
+        val token = UUID.randomUUID().toString().replace("-", "")
+        // 只保留最近几个会话，旧的作废
+        while (sessions.size >= 8) {
+            sessions.keys.firstOrNull()?.let { sessions.remove(it) } ?: break
+        }
+        sessions[token] = Session(
+            referer = item.referer.ifEmpty { item.pageUrl },
+            userAgent = sniffRequestUserAgent(item),
+            cookieFor = { url ->
+                runCatching { CookieManager.getInstance().getCookie(url) ?: "" }
+                    .getOrDefault("")
+            },
+        )
+        return proxyUrl(token, item.url)
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun stop(token: String) {
+        // 不立刻作废：播放进度里存的是代理地址，留着会话
+        // 从「继续观看」回来才能接着播；数量上限在 start 里管。
+    }
+
+    /** 从代理地址里取出令牌（退出播放时作废会话用）。 */
+    fun tokenOf(proxyUrl: String): String =
+        proxyUrl.substringAfter("127.0.0.1", "")
+            .substringAfter('/', "")
+            .substringBefore('/', "")
+
+    private fun proxyUrl(token: String, realUrl: String): String {
+        val encoded = java.net.URLEncoder.encode(realUrl, "UTF-8")
+        // 路径带上 .m3u8 后缀，播放器才认得出是分片流
+        val suffix = if (sniffUrlExtension(realUrl) == "m3u8") "/play.m3u8" else "/play"
+        return "http://127.0.0.1:$port/$token$suffix?u=$encoded"
+    }
+
+    @Synchronized
+    private fun ensureServer() {
+        if (serverSocket != null) return
+        val socket = java.net.ServerSocket(
+            0, 50, java.net.InetAddress.getByName("127.0.0.1"),
+        )
+        serverSocket = socket
+        port = socket.localPort
+        executor.execute {
+            while (!socket.isClosed) {
+                val client = runCatching { socket.accept() }.getOrNull() ?: break
+                executor.execute { runCatching { handle(client) } }
+            }
+        }
+    }
+
+    private fun handle(client: java.net.Socket) {
+        client.use { socket ->
+            socket.soTimeout = 30_000
+            val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val requestLine = reader.readLine() ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) return
+            val method = parts[0].uppercase()
+            val target = parts[1]
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val name = line.substringBefore(':').trim().lowercase()
+                val value = line.substringAfter(':', "").trim()
+                if (name.isNotEmpty()) headers[name] = value
+            }
+            val path = target.substringBefore('?')
+            val token = path.trimStart('/').substringBefore('/')
+            val session = sessions[token] ?: run {
+                writeSimple(socket, 403, "Forbidden")
+                return
+            }
+            val query = target.substringAfter('?', "")
+            val realUrl = query.split('&').firstOrNull { it.startsWith("u=") }
+                ?.substringAfter('=')
+                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            if (realUrl.isNullOrEmpty() ||
+                (!realUrl.startsWith("http://", true) &&
+                    !realUrl.startsWith("https://", true))
+            ) {
+                writeSimple(socket, 400, "Bad Request")
+                return
+            }
+            forward(socket, method, realUrl, headers["range"], session, token)
+        }
+    }
+
+    private fun forward(
+        socket: java.net.Socket,
+        method: String,
+        realUrl: String,
+        range: String?,
+        session: Session,
+        token: String,
+    ) {
+        var url = realUrl
+        var redirects = 0
+        while (true) {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = if (method == "HEAD") "HEAD" else "GET"
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", session.userAgent)
+                if (session.referer.isNotEmpty()) {
+                    setRequestProperty("Referer", session.referer)
+                }
+                session.cookieFor(url).takeIf { it.isNotEmpty() }
+                    ?.let { setRequestProperty("Cookie", it) }
+                if (!range.isNullOrEmpty()) setRequestProperty("Range", range)
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 301..308) {
+                    val location = conn.getHeaderField("Location")
+                    if (!location.isNullOrEmpty() && redirects < 5) {
+                        url = runCatching {
+                            java.net.URI(url).resolve(location).toString()
+                        }.getOrDefault(location)
+                        redirects++
+                        continue
+                    }
+                }
+                val contentType = conn.contentType ?: ""
+                val isPlaylist = sniffUrlExtension(url) == "m3u8" ||
+                    contentType.contains("mpegurl", true) ||
+                    contentType.contains("vnd.apple", true)
+                val out = socket.getOutputStream().buffered()
+                if (isPlaylist && code in 200..299 && method != "HEAD") {
+                    val text = conn.inputStream.use {
+                        String(it.readBytes(), Charsets.UTF_8)
+                    }
+                    val rewritten = rewriteHlsPlaylist(text, url) { resolved ->
+                        proxyUrl(token, resolved)
+                    }
+                    val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                    writeHead(
+                        out, code, "application/vnd.apple.mpegurl",
+                        bytes.size.toLong(), null,
+                    )
+                    out.write(bytes)
+                    out.flush()
+                    return
+                }
+                writeHead(
+                    out, code, contentType.ifEmpty { "application/octet-stream" },
+                    conn.contentLengthLong, conn.getHeaderField("Content-Range"),
+                )
+                if (method != "HEAD" && code in 200..299) {
+                    conn.inputStream.use { input -> input.copyTo(out, 64 * 1024) }
+                } else if (method != "HEAD") {
+                    runCatching {
+                        conn.errorStream?.use { input -> input.copyTo(out, 64 * 1024) }
+                    }
+                }
+                out.flush()
+                return
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    private fun writeHead(
+        out: java.io.OutputStream,
+        code: Int,
+        contentType: String,
+        contentLength: Long,
+        contentRange: String?,
+    ) {
+        val head = buildString {
+            append("HTTP/1.1 ").append(code).append(' ')
+                .append(if (code in 200..299) "OK" else "Error").append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            if (contentLength >= 0) {
+                append("Content-Length: ").append(contentLength).append("\r\n")
+            }
+            if (!contentRange.isNullOrEmpty()) {
+                append("Content-Range: ").append(contentRange).append("\r\n")
+            }
+            append("Accept-Ranges: bytes\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(head.toByteArray(Charsets.ISO_8859_1))
+    }
+
+    private fun writeSimple(socket: java.net.Socket, code: Int, message: String) {
+        runCatching {
+            val out = socket.getOutputStream()
+            writeHead(out, code, "text/plain", 0, null)
+            out.flush()
+        }
+    }
 }
 
+/**
+ * 嗅探视频在线播放：经本地代理带 Cookie/Referer/UA 流式播（m3u8 也行），
+ * 交给内置播放器的还是普通 PlayRequest/VideoItem。
+ * 返回请求和代理令牌（退出播放时用令牌作废会话）。
+ */
+internal fun buildSniffPlayRequest(item: SniffItem, pageTitle: String): Pair<PlayRequest, String> {
+    val proxyUrl = SniffPlayProxy.start(item)
+    val isHls = sniffUrlExtension(item.url) == "m3u8" ||
+        item.mimeType.contains("mpegurl", true)
+    val title = pageTitle.takeIf { it.isNotBlank() && it != "新标签" && it != "无痕标签" }
+        ?: item.fileName.ifBlank { sniffUrlHost(item.url) }
+    val video = VideoItem(
+        id = "sniff:${item.url}",
+        uriString = proxyUrl,
+        title = title,
+        folderName = "在线播放",
+        folderPath = "network",
+        durationMs = 0L,
+        sizeBytes = if (item.sizeBytes > 0) item.sizeBytes else 0L,
+        width = item.width,
+        height = item.height,
+        dateAddedSec = System.currentTimeMillis() / 1000,
+        mimeType = if (isHls) "application/x-mpegURL" else item.mimeType,
+    )
+    return PlayRequest(listOf(video), 0) to SniffPlayProxy.tokenOf(proxyUrl)
+}
+
+internal fun stopSniffPlay(token: String) = SniffPlayProxy.stop(token)
+
+/** 正在在线播放的嗅探视频（播放页下载按钮和退出清理用）。 */
+internal class SniffPlayState(
+    val item: SniffItem,
+    val request: PlayRequest,
+    val proxyToken: String,
+)
+
+
 @Composable
-private fun SniffItemRow(item: SniffItem, sizeBytes: Long, onDownload: () -> Unit) {
+private fun SniffItemRow(
+    item: SniffItem,
+    sizeBytes: Long,
+    onDownload: () -> Unit,
+    onPlay: (() -> Unit)? = null,
+) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // 缩略图：图片用原图、视频用 poster，异步加载；没有/失败显示类型图标
+        var thumb by remember(item.url, item.posterUrl) {
+            mutableStateOf<android.graphics.Bitmap?>(null)
+        }
+        LaunchedEffect(item.url, item.posterUrl) {
+            thumb = SniffThumbLoader.load(item)
+        }
         Surface(
-            modifier = Modifier.size(44.dp),
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(width = 64.dp, height = 48.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(sniffKindIcon(item.kind), contentDescription = null)
+                val bitmap = thumb
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    Icon(sniffKindIcon(item.kind), contentDescription = null)
+                }
             }
         }
         Spacer(Modifier.width(12.dp))
@@ -1650,13 +1889,18 @@ private fun SniffItemRow(item: SniffItem, sizeBytes: Long, onDownload: () -> Uni
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val (resW, resH) = sniffItemResolution(item)
+            // 只留分辨率和大小，短到不会被按钮挤截断
+            val resolution = when {
+                resW > 0 && resH > 0 -> "${resW}×${resH}"
+                resH > 0 -> "${resH}p"
+                item.qualityHint.isNotEmpty() && item.qualityHint != "分片流" ->
+                    item.qualityHint
+                else -> ""
+            }
             val meta = listOf(
-                sniffKindDisplayLabel(item.kind),
-                if (item.qualityHint == "分片流") "在线播放" else item.qualityHint,
+                resolution,
                 if (sizeBytes > 0) formatSize(sizeBytes) else "大小未知",
-                if (item.width > 0 && item.height > 0) {
-                    "${item.width}×${item.height}"
-                } else "",
             ).filter { it.isNotEmpty() }.joinToString("  ·  ")
             Text(
                 meta,
@@ -1665,6 +1909,15 @@ private fun SniffItemRow(item: SniffItem, sizeBytes: Long, onDownload: () -> Uni
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (onPlay != null) {
+            IconButton(onClick = onPlay) {
+                Icon(
+                    AppIcons.Play,
+                    contentDescription = "在线播放 ${item.fileName}",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
         IconButton(onClick = onDownload) {
             Icon(
@@ -1676,10 +1929,65 @@ private fun SniffItemRow(item: SniffItem, sizeBytes: Long, onDownload: () -> Uni
     }
 }
 
+/** 筛选里的小输入框（大小 MB / 分辨率），紧凑一行多个。 */
+@Composable
+private fun SniffFilterField(
+    value: String,
+    label: String,
+    decimal: Boolean,
+    isError: Boolean,
+    modifier: Modifier = Modifier,
+    onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { input ->
+            val cleaned = input.filter { it.isDigit() || (decimal && it == '.') }
+                .take(10)
+            onChange(cleaned)
+        },
+        modifier = modifier,
+        label = { Text(label, maxLines = 1) },
+        placeholder = { Text("不限", maxLines = 1) },
+        singleLine = true,
+        isError = isError,
+        textStyle = MaterialTheme.typography.bodyMedium,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (decimal) KeyboardType.Decimal else KeyboardType.Number,
+            imeAction = ImeAction.Next,
+        ),
+    )
+}
+
+/** 横滑的 chip 行：右边还有内容时边缘渐隐，一眼能看出能滑，不像被切掉。 */
+@Composable
+private fun SniffChipRow(content: @Composable () -> Unit) {
+    val scrollState = rememberScrollState()
+    Box(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.horizontalScroll(scrollState).padding(end = 28.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) { content() }
+        if (scrollState.canScrollForward) {
+            val fade = MaterialTheme.colorScheme.surfaceContainerLow
+            Box(
+                Modifier.align(Alignment.CenterEnd).width(28.dp).height(36.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color.Transparent, fade),
+                        ),
+                    ),
+            )
+        }
+    }
+}
+
 /**
  * 嗅探列表（真实和 demo 共用）。sizes 是后来补查到的大小，key 是网址。
- * 类型/大小/搜索/排序都在这里；自定义大小和排序选择通过
- * onFilterPrefsChanged 存回浏览器设置，下次打开还在。
+ * 筛选自由组合：类型多选、自填大小/分辨率范围（折叠区）、排序；
+ * 选择通过 onFilterChanged 存回浏览器设置，下次打开还在。
+ * 视频行有在线播放按钮（onPlay），下载按钮一直在旁边。
  */
 @Composable
 private fun SniffSheetContent(
@@ -1689,63 +1997,51 @@ private fun SniffSheetContent(
     onDownloadAll: (List<SniffItem>, Boolean) -> Unit,
     onRescan: () -> Unit,
     onOpenDownloads: () -> Unit,
-    initialSizePreset: SniffSizePreset = SniffSizePreset.ALL,
-    initialCustomMinMb: String = "",
-    initialCustomMaxMb: String = "",
-    initialSortDescending: Boolean = true,
-    onFilterPrefsChanged: (
-        preset: SniffSizePreset,
-        customMinMb: String,
-        customMaxMb: String,
-        sortDescending: Boolean,
-    ) -> Unit = { _, _, _, _ -> },
+    onPlay: (SniffItem) -> Unit = {},
+    initialFilter: SniffFilter = SniffFilter(),
+    onFilterChanged: (SniffFilter) -> Unit = {},
 ) {
-    var category by remember { mutableStateOf<SniffKind?>(null) }
-    var sizePreset by remember { mutableStateOf(initialSizePreset) }
-    var customMinMb by remember { mutableStateOf(initialCustomMinMb) }
-    var customMaxMb by remember { mutableStateOf(initialCustomMaxMb) }
-    var sortDescending by remember { mutableStateOf(initialSortDescending) }
+    var filter by remember { mutableStateOf(initialFilter) }
     var query by remember { mutableStateOf("") }
+    var filterOpen by remember { mutableStateOf(false) }
     // 下完直接存入隐私空间（单个和一键都按这个开关）
     var saveToVault by remember { mutableStateOf(false) }
 
-    // 状态改完马上存（赋值是立刻生效的，直接读当前值）
-    fun persist() {
-        onFilterPrefsChanged(sizePreset, customMinMb, customMaxMb, sortDescending)
+    fun update(next: SniffFilter) {
+        filter = next
+        onFilterChanged(next)
     }
 
     val outcome = filterSniffItems(
         items = items,
         sizes = sizes,
-        kind = category,
-        sizePreset = sizePreset,
-        customMinMbText = customMinMb,
-        customMaxMbText = customMaxMb,
+        filter = filter,
         query = query,
-        sortDescending = sortDescending,
+        kindLabel = ::sniffKindDisplayLabel,
     )
     val shown = outcome.shown
     val typeCounts = sniffTypeCounts(
         items = items,
         sizes = sizes,
-        sizePreset = sizePreset,
-        customMinMbText = customMinMb,
-        customMaxMbText = customMaxMb,
+        filter = filter,
         query = query,
+        kindLabel = ::sniffKindDisplayLabel,
     )
-    val customError = if (sizePreset == SniffSizePreset.CUSTOM) {
-        parseSniffCustomSizeMb(customMinMb, customMaxMb).error
-    } else {
-        null
-    }
-    val filterActive = category != null || query.isNotBlank() ||
-        sizePreset != SniffSizePreset.ALL
+    val sizeError = parseSniffSizeRangeMb(filter.minMbText, filter.maxMbText).error
+    val resError = parseSniffResolutionRange(
+        filter.minWidthText, filter.maxWidthText,
+        filter.minHeightText, filter.maxHeightText,
+    ).error
+    val filterActive = filter.restricted || query.isNotBlank()
 
     fun clearFilters() {
-        category = null
         query = ""
-        sizePreset = SniffSizePreset.ALL
-        persist()
+        update(filter.copy(
+            kinds = emptySet(),
+            minMbText = "", maxMbText = "",
+            minWidthText = "", maxWidthText = "",
+            minHeightText = "", maxHeightText = "",
+        ))
     }
 
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -1797,135 +2093,169 @@ private fun SniffSheetContent(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                // 类型多选：点哪个选哪个，再点取消；「全部」清空选择
+                SniffChipRow {
                     AppChip(
-                        selected = category == null,
-                        onClick = { category = null },
+                        selected = filter.kinds.isEmpty(),
+                        onClick = { update(filter.copy(kinds = emptySet())) },
                         label = "全部 ${typeCounts[null] ?: 0}",
                     )
                     SniffKind.entries.forEach { kind ->
                         AppChip(
-                            selected = category == kind,
-                            onClick = { category = kind },
+                            selected = kind in filter.kinds,
+                            onClick = {
+                                val next = if (kind in filter.kinds) {
+                                    filter.kinds - kind
+                                } else {
+                                    filter.kinds + kind
+                                }
+                                update(filter.copy(kinds = next))
+                            },
                             label = "${sniffKindDisplayLabel(kind)} ${typeCounts[kind] ?: 0}",
                         )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SniffSizePreset.entries.forEach { preset ->
+                // 排序 + 筛选折叠入口，一行搞定
+                SniffChipRow {
+                    AppChip(
+                        selected = filterOpen || filter.restricted,
+                        onClick = { filterOpen = !filterOpen },
+                        label = if (filterOpen) "筛选 ▴" else "筛选 ▾",
+                    )
+                    SniffSort.entries.forEach { sort ->
                         AppChip(
-                            selected = sizePreset == preset,
+                            selected = filter.sort == sort,
+                            onClick = { update(filter.copy(sort = sort)) },
+                            label = sort.label,
+                        )
+                    }
+                    if (filter.sort != SniffSort.DEFAULT) {
+                        AppChip(
+                            selected = filter.sortDescending,
                             onClick = {
-                                sizePreset = preset
-                                persist()
+                                update(filter.copy(
+                                    sortDescending = !filter.sortDescending,
+                                ))
                             },
-                            label = preset.label,
+                            label = if (filter.sortDescending) "大到小" else "小到大",
                         )
                     }
                 }
-                if (sizePreset == SniffSizePreset.CUSTOM) {
+                if (filterOpen) {
                     Spacer(Modifier.height(10.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
-                            value = customMinMb,
-                            onValueChange = { input ->
-                                val cleaned = input.filter { it.isDigit() || it == '.' }
-                                    .take(10)
-                                customMinMb = cleaned
-                                persist()
-                            },
-                            modifier = Modifier.weight(1f),
-                            label = { Text("最小（MB）") },
-                            placeholder = { Text("不限") },
-                            singleLine = true,
-                            isError = customError != null,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Decimal,
-                                imeAction = ImeAction.Next,
-                            ),
+                        Text(
+                            "大小",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(36.dp),
                         )
+                        SniffFilterField(
+                            value = filter.minMbText,
+                            label = "最小 MB",
+                            decimal = true,
+                            isError = sizeError != null,
+                            modifier = Modifier.weight(1f),
+                        ) { update(filter.copy(minMbText = it)) }
                         Text(
                             "到",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedTextField(
-                            value = customMaxMb,
-                            onValueChange = { input ->
-                                val cleaned = input.filter { it.isDigit() || it == '.' }
-                                    .take(10)
-                                customMaxMb = cleaned
-                                persist()
-                            },
+                        SniffFilterField(
+                            value = filter.maxMbText,
+                            label = "最大 MB",
+                            decimal = true,
+                            isError = sizeError != null,
                             modifier = Modifier.weight(1f),
-                            label = { Text("最大（MB）") },
-                            placeholder = { Text("不限") },
-                            singleLine = true,
-                            isError = customError != null,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Decimal,
-                                imeAction = ImeAction.Done,
-                            ),
+                        ) { update(filter.copy(maxMbText = it)) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "宽",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(36.dp),
+                        )
+                        SniffFilterField(
+                            value = filter.minWidthText,
+                            label = "最小",
+                            decimal = false,
+                            isError = resError != null,
+                            modifier = Modifier.weight(1f),
+                        ) { update(filter.copy(minWidthText = it)) }
+                        Text(
+                            "到",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        SniffFilterField(
+                            value = filter.maxWidthText,
+                            label = "最大",
+                            decimal = false,
+                            isError = resError != null,
+                            modifier = Modifier.weight(1f),
+                        ) { update(filter.copy(maxWidthText = it)) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "高",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(36.dp),
+                        )
+                        SniffFilterField(
+                            value = filter.minHeightText,
+                            label = "最小",
+                            decimal = false,
+                            isError = resError != null,
+                            modifier = Modifier.weight(1f),
+                        ) { update(filter.copy(minHeightText = it)) }
+                        Text(
+                            "到",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        SniffFilterField(
+                            value = filter.maxHeightText,
+                            label = "最大",
+                            decimal = false,
+                            isError = resError != null,
+                            modifier = Modifier.weight(1f),
+                        ) { update(filter.copy(maxHeightText = it)) }
+                    }
+                    val error = sizeError ?: resError
+                    if (error != null) {
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 6.dp),
                         )
                     }
-                    Text(
-                        customError
-                            ?: "只显示这个大小范围内的，大小未知的会排在最后，不会被藏起来。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (customError != null) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "按大小排",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    AppChip(
-                        selected = sortDescending,
-                        onClick = {
-                            sortDescending = true
-                            persist()
-                        },
-                        label = "大到小",
-                    )
-                    AppChip(
-                        selected = !sortDescending,
-                        onClick = {
-                            sortDescending = false
-                            persist()
-                        },
-                        label = "小到大",
-                    )
-                    Spacer(Modifier.weight(1f))
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "显示 ${shown.size} / 共 ${items.size} 个",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        modifier = Modifier.weight(1f),
                     )
-                }
-                if (filterActive) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (filterActive) {
                         TextButton(onClick = { clearFilters() }) { Text("清除筛选") }
                     }
                 }
@@ -1933,7 +2263,7 @@ private fun SniffSheetContent(
                 if (shown.isEmpty()) {
                     Column(Modifier.padding(vertical = 16.dp)) {
                         Text(
-                            "没有符合这些条件的资源。换个类型、大小或搜索词试试。",
+                            "没有符合这些条件的资源。换个类型、范围或搜索词试试。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1947,12 +2277,12 @@ private fun SniffSheetContent(
                         Modifier.heightIn(max = listMaxHeight),
                         contentPadding = PaddingValues(bottom = 10.dp),
                     ) {
-                        if (outcome.sizeRestricted && outcome.unknownSize.isNotEmpty() &&
+                        if (outcome.restricted && outcome.unknown.isNotEmpty() &&
                             outcome.matched.isNotEmpty()
                         ) {
                             item(key = "__matched_header") {
                                 Text(
-                                    "符合大小的 ${outcome.matched.size} 个",
+                                    "符合条件的 ${outcome.matched.size} 个",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
@@ -1964,9 +2294,14 @@ private fun SniffSheetContent(
                                 item = item,
                                 sizeBytes = sniffItemSizeBytes(item, sizes),
                                 onDownload = { onDownload(item, saveToVault) },
+                                onPlay = if (item.kind == SniffKind.VIDEO) {
+                                    { onPlay(item) }
+                                } else {
+                                    null
+                                },
                             )
                         }
-                        if (outcome.unknownSize.isNotEmpty()) {
+                        if (outcome.unknown.isNotEmpty()) {
                             item(key = "__unknown_header") {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth()
@@ -1977,9 +2312,8 @@ private fun SniffSheetContent(
                                         MaterialTheme.colorScheme.onSurfaceVariant,
                                 ) {
                                     Text(
-                                        "大小未知的 ${outcome.unknownSize.size} 个：" +
-                                            "还不知道它们有多大，所以没被大小筛选藏起来，" +
-                                            "排在最后。一键下载也会带上它们。",
+                                        "大小/分辨率未知的 ${outcome.unknown.size} 个，" +
+                                            "排在最后，一键下载也会带上。",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(
@@ -1989,11 +2323,16 @@ private fun SniffSheetContent(
                                     )
                                 }
                             }
-                            items(outcome.unknownSize, key = { it.url }) { item ->
+                            items(outcome.unknown, key = { it.url }) { item ->
                                 SniffItemRow(
                                     item = item,
                                     sizeBytes = sniffItemSizeBytes(item, sizes),
                                     onDownload = { onDownload(item, saveToVault) },
+                                    onPlay = if (item.kind == SniffKind.VIDEO) {
+                                        { onPlay(item) }
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -2047,6 +2386,7 @@ private fun SniffSheetContent(
     }
 }
 
+
 // ---- 浏览器主界面 ----
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2084,7 +2424,8 @@ fun BrowserTab(
     var showBookmarksHistory by remember { mutableStateOf(false) }
     var bookmarksMode by remember { mutableIntStateOf(0) } // 0 书签 1 历史
     var showSettingsSheet by remember { mutableStateOf(false) }
-    var showZoomDialog by remember { mutableStateOf(false) }
+    // 嗅探在线播放：非 null 时全屏盖上内置播放器
+    var sniffPlay by remember { mutableStateOf<SniffPlayState?>(null) }
     var showFind by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     val findFocusRequester = remember { FocusRequester() }
@@ -2094,34 +2435,6 @@ fun BrowserTab(
     var engineSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     val sniffSizes = remember { mutableStateMapOf<String, Long>() }
     val sniffSizeFetching = remember { mutableSetOf<String>() }
-
-    // 文字缩放双向同步：浏览器设置组改的是 BrowserSession.textZoom，
-    // Store.settings.browserTextZoom 是同一件事的另一份记录。
-    // 谁变了就把另一份对齐；第一次进来时浏览器存档优先，
-    // 没存过就用 Store 里的值。
-    var lastSyncedZoom by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(store.settings.browserTextZoom, BrowserSession.textZoom) {
-        val storeZoom = clampBrowserTextZoom(store.settings.browserTextZoom)
-        val sessionZoom = BrowserSession.textZoom
-        when {
-            lastSyncedZoom == -1 -> {
-                if (!BrowserSession.textZoomFromPrefs && storeZoom != sessionZoom) {
-                    BrowserSession.updateTextZoom(storeZoom)
-                } else if (storeZoom != sessionZoom) {
-                    store.updateSettings { it.copy(browserTextZoom = sessionZoom) }
-                }
-                lastSyncedZoom = BrowserSession.textZoom
-            }
-            sessionZoom != lastSyncedZoom -> {
-                store.updateSettings { it.copy(browserTextZoom = sessionZoom) }
-                lastSyncedZoom = sessionZoom
-            }
-            storeZoom != lastSyncedZoom -> {
-                BrowserSession.updateTextZoom(storeZoom)
-                lastSyncedZoom = storeZoom
-            }
-        }
-    }
 
     LaunchedEffect(tab.id, tab.url) {
         if (!addressFocused) addressValue = TextFieldValue(tab.url)
@@ -2244,6 +2557,10 @@ fun BrowserTab(
 
     BackHandler {
         when {
+            sniffPlay != null -> {
+                sniffPlay?.let { stopSniffPlay(it.proxyToken) }
+                sniffPlay = null
+            }
             BrowserSession.fullscreenView != null -> exitFullscreen()
             BrowserSession.jsDialog != null -> {
                 val dialog = BrowserSession.jsDialog!!
@@ -2282,6 +2599,7 @@ fun BrowserTab(
         if (tab.incognito) {
             // 无痕主页就是空白起始页，不自动打开网页
             tab.sniffItems.clear()
+            tab.pagePosterUrl = ""
             tab.title = "无痕标签"
             tab.url = ""
             tab.error = null
@@ -2980,16 +3298,6 @@ fun BrowserTab(
                             )
                             DropdownMenuItem(
                                 text = {
-                                    Text("页面缩放 ${BrowserSession.textZoom}%")
-                                },
-                                leadingIcon = { Icon(BrowserIcons.TextSize, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    showZoomDialog = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = {
                                     Text("搜索引擎：${BrowserSession.engine.label}")
                                 },
                                 leadingIcon = { Icon(AppIcons.Search, null) },
@@ -3104,15 +3412,13 @@ fun BrowserTab(
                     showSniff = false
                     onOpenDownloads()
                 },
-                initialSizePreset = BrowserSession.sniffSizePreset,
-                initialCustomMinMb = BrowserSession.sniffCustomMinMb,
-                initialCustomMaxMb = BrowserSession.sniffCustomMaxMb,
-                initialSortDescending = BrowserSession.sniffSortDescending,
-                onFilterPrefsChanged = { preset, minMb, maxMb, descending ->
-                    BrowserSession.saveSniffFilterPrefs(
-                        preset, minMb, maxMb, descending,
-                    )
+                onPlay = { item ->
+                    showSniff = false
+                    val (request, token) = buildSniffPlayRequest(item, tab.title)
+                    sniffPlay = SniffPlayState(item, request, token)
                 },
+                initialFilter = BrowserSession.sniffFilter,
+                onFilterChanged = { BrowserSession.saveSniffFilterPrefs(it) },
             )
         }
     }
@@ -3161,17 +3467,6 @@ fun BrowserTab(
                 )
             }
         }
-    }
-
-    // 页面缩放
-    if (showZoomDialog) {
-        BrowserZoomDialog(
-            textZoom = BrowserSession.textZoom,
-            gestureZoom = BrowserSession.gestureZoom,
-            onTextZoom = { BrowserSession.updateTextZoom(it) },
-            onGestureZoom = { BrowserSession.updateGestureZoom(it) },
-            onDismiss = { showZoomDialog = false },
-        )
     }
 
     // 添加/编辑书签（标题可改）
@@ -3302,6 +3597,48 @@ fun BrowserTab(
                 downloadSniff(listOf(item), saveToVault = false)
             },
         )
+    }
+    // 嗅探在线播放：内置播放器全屏盖上，右上角保留下载按钮
+    sniffPlay?.let { play ->
+        val playActivity = context as? Activity
+        if (playActivity != null) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                PlayerScreen(
+                    activity = playActivity,
+                    store = store,
+                    request = play.request,
+                    onExit = {
+                        stopSniffPlay(play.proxyToken)
+                        sniffPlay = null
+                    },
+                    onExpectExternalUi = onExpectExternalUi,
+                )
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 8.dp, end = 12.dp),
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.45f),
+                    contentColor = Color.White,
+                ) {
+                    IconButton(
+                        onClick = { downloadSniff(listOf(play.item), false) },
+                    ) {
+                        Icon(
+                            AppIcons.Download,
+                            contentDescription = "下载这个视频",
+                        )
+                    }
+                }
+            }
+        } else {
+            LaunchedEffect(play) {
+                stopSniffPlay(play.proxyToken)
+                sniffPlay = null
+                browserToast("现在没法打开播放器")
+            }
+        }
     }
 }
 
@@ -3976,74 +4313,6 @@ private fun BrowserDownloadConfirmDialog(
     )
 }
 
-@Composable
-private fun BrowserZoomDialog(
-    textZoom: Int,
-    gestureZoom: Boolean,
-    onTextZoom: (Int) -> Unit,
-    onGestureZoom: (Boolean) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("页面缩放") },
-        text = {
-            Column {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onTextZoom(stepBrowserTextZoom(textZoom, -1)) },
-                        enabled = textZoom > BROWSER_TEXT_ZOOM_MIN,
-                        contentPadding = PaddingValues(
-                            horizontal = 14.dp, vertical = 8.dp,
-                        ),
-                    ) { Text("缩小", maxLines = 1, softWrap = false) }
-                    Text(
-                        "$textZoom%",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(
-                        onClick = { onTextZoom(stepBrowserTextZoom(textZoom, 1)) },
-                        enabled = textZoom < BROWSER_TEXT_ZOOM_MAX,
-                        contentPadding = PaddingValues(
-                            horizontal = 14.dp, vertical = 8.dp,
-                        ),
-                    ) { Text("放大", maxLines = 1, softWrap = false) }
-                }
-                Slider(
-                    value = textZoom.toFloat(),
-                    onValueChange = { onTextZoom(it.toInt()) },
-                    valueRange = BROWSER_TEXT_ZOOM_MIN.toFloat()..
-                        BROWSER_TEXT_ZOOM_MAX.toFloat(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(80, 100, 120, 150).forEach { preset ->
-                        AppChip(
-                            selected = textZoom == preset,
-                            onClick = { onTextZoom(preset) },
-                            label = "$preset%",
-                        )
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-                BrowserSwitchRow(
-                    title = "手势缩放",
-                    subtitle = "双指捏合放大或缩小页面",
-                    checked = gestureZoom,
-                    onCheckedChange = onGestureZoom,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
-        },
-    )
-}
-
 // ---- 清除数据（历史 / 缓存 / 登录状态分开清）----
 
 private fun clearBrowserHistory() {
@@ -4518,11 +4787,6 @@ private fun DemoBrowser(
                                 },
                                 onClick = { demoAdBlock = !demoAdBlock },
                             )
-                            DropdownMenuItem(
-                                text = { Text("页面缩放 100%") },
-                                leadingIcon = { Icon(BrowserIcons.TextSize, null) },
-                                onClick = { menuOpen = false },
-                            )
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("浏览器设置") },
@@ -4680,23 +4944,18 @@ private enum class BrowserClearKind(
 fun BrowserScriptsSettingsGroup(demo: Boolean, onExpectExternalUi: (Boolean) -> Unit) {
     val context = LocalContext.current
     if (!demo) BrowserSession.ensureLoaded(context)
-    // 真实模式直接读 BrowserSession，不另存一份：这里改了搜索引擎/缩放，
-    // 浏览器那边马上就是新的；在浏览器菜单里改了，回来这里看到的也是新的。
-    // 文字缩放还会由 BrowserTab 同步回 Store.settings.browserTextZoom。
-    // demo 才用本地假状态。
+    // 真实模式直接读 BrowserSession，不另存一份：这里改了搜索引擎等，
+    // 浏览器那边马上就是新的。demo 才用本地假状态。
     var demoEngine by remember { mutableStateOf(BrowserSearchEngine.BAIDU) }
     var demoAdBlock by remember { mutableStateOf(true) }
     var demoDesktopDefault by remember { mutableStateOf(false) }
-    var demoTextZoom by remember { mutableIntStateOf(100) }
     var demoGestureZoom by remember { mutableStateOf(true) }
     val engine = if (demo) demoEngine else BrowserSession.engine
     val adBlock = if (demo) demoAdBlock else BrowserSession.adBlock
     val desktopDefault =
         if (demo) demoDesktopDefault else BrowserSession.desktopDefault
-    val textZoom = if (demo) demoTextZoom else BrowserSession.textZoom
     val gestureZoom = if (demo) demoGestureZoom else BrowserSession.gestureZoom
     var clearKind by remember { mutableStateOf<BrowserClearKind?>(null) }
-    var zoomOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
     var scriptsOpen by remember { mutableStateOf(false) }
 
@@ -4757,61 +5016,6 @@ fun BrowserScriptsSettingsGroup(demo: Boolean, onExpectExternalUi: (Boolean) -> 
                     }
                 },
             )
-            Row(
-                Modifier.fillMaxWidth().clickable { zoomOpen = !zoomOpen }
-                    .padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "页面文字大小",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.width(82.dp),
-                )
-                Text(
-                    "$textZoom%",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    AppIcons.ChevronRight,
-                    contentDescription = if (zoomOpen) "收起" else "展开",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                        .rotate(if (zoomOpen) 90f else 0f),
-                )
-            }
-            if (zoomOpen) {
-                Slider(
-                    value = textZoom.toFloat(),
-                    onValueChange = { value ->
-                        if (demo) {
-                            demoTextZoom = clampBrowserTextZoom(value.toInt())
-                        } else {
-                            BrowserSession.updateTextZoom(value.toInt())
-                        }
-                    },
-                    valueRange = BROWSER_TEXT_ZOOM_MIN.toFloat()..
-                        BROWSER_TEXT_ZOOM_MAX.toFloat(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(80, 100, 120, 150).forEach { preset ->
-                        AppChip(
-                            selected = textZoom == preset,
-                            onClick = {
-                                if (demo) {
-                                    demoTextZoom = preset
-                                } else {
-                                    BrowserSession.updateTextZoom(preset)
-                                }
-                            },
-                            label = "$preset%",
-                        )
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-            }
             BrowserFoldRow("更多", moreOpen) { moreOpen = !moreOpen }
             if (moreOpen) {
                 Row(

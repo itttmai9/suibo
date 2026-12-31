@@ -105,6 +105,8 @@ class SniffScriptsTest {
         assertEquals("1080p", sniffQualityHint("https://a.com/movie_1080p.mp4"))
         assertEquals("720p", sniffQualityHint("https://a.com/720p/movie.mp4"))
         assertEquals("4K", sniffQualityHint("https://a.com/movie-4k.mp4"))
+        assertEquals("1080p", sniffQualityHint("https://a.com/hls-1080p-59cf2.m3u8"))
+        assertEquals("360p", sniffQualityHint("https://a.com/hls-360p-60c97.m3u8"))
         assertEquals("分片流", sniffQualityHint("https://a.com/hls/master.m3u8"))
         assertEquals("分片流", sniffQualityHint("https://a.com/dash/manifest.mpd"))
         assertEquals("1080p", sniffQualityHint("https://a.com/1920x1080/movie.mp4"))
@@ -309,18 +311,18 @@ class SniffFilterTest {
     )
 
     @org.junit.Test
-    fun sizePresetBoundaries() {
+    fun sizeRangeBoundaries() {
         val items = listOf(
             item("a.mp4", SniffKind.VIDEO, 9),
             item("b.mp4", SniffKind.VIDEO, 10),
             item("c.mp4", SniffKind.VIDEO, 100),
             item("d.mp4", SniffKind.VIDEO, 500),
         )
-        val under = filterSniffItems(items, sizePreset = SniffSizePreset.UNDER_10_MB)
+        val under = filterSniffItems(items, filter = SniffFilter(maxMbText = "9"))
         org.junit.Assert.assertEquals(listOf("a.mp4"), under.matched.map { it.fileName })
-        val mid = filterSniffItems(items, sizePreset = SniffSizePreset.FROM_10_TO_100_MB)
+        val mid = filterSniffItems(items, filter = SniffFilter(minMbText = "10", maxMbText = "99"))
         org.junit.Assert.assertEquals(listOf("b.mp4"), mid.matched.map { it.fileName })
-        val big = filterSniffItems(items, sizePreset = SniffSizePreset.OVER_500_MB)
+        val big = filterSniffItems(items, filter = SniffFilter(minMbText = "500"))
         org.junit.Assert.assertEquals(listOf("d.mp4"), big.matched.map { it.fileName })
     }
 
@@ -330,7 +332,7 @@ class SniffFilterTest {
             item("known.mp4", SniffKind.VIDEO, 50),
             item("mystery.m3u8", SniffKind.VIDEO, -1),
         )
-        val out = filterSniffItems(items, sizePreset = SniffSizePreset.FROM_10_TO_100_MB)
+        val out = filterSniffItems(items, filter = SniffFilter(minMbText = "10", maxMbText = "99"))
         org.junit.Assert.assertEquals(listOf("known.mp4"), out.matched.map { it.fileName })
         org.junit.Assert.assertEquals(listOf("mystery.m3u8"), out.unknownSize.map { it.fileName })
         org.junit.Assert.assertEquals(2, out.shown.size)
@@ -342,22 +344,12 @@ class SniffFilterTest {
             item("small.mp3", SniffKind.AUDIO, 3),
             item("big.mp4", SniffKind.VIDEO, 300),
         )
-        val out = filterSniffItems(
-            items,
-            sizePreset = SniffSizePreset.CUSTOM,
-            customMinMbText = "10",
-            customMaxMbText = "400",
-        )
+        val out = filterSniffItems(items, filter = SniffFilter(minMbText = "10", maxMbText = "400"))
         org.junit.Assert.assertEquals(listOf("big.mp4"), out.matched.map { it.fileName })
         // 填错不藏东西
-        val bad = filterSniffItems(
-            items,
-            sizePreset = SniffSizePreset.CUSTOM,
-            customMinMbText = "abc",
-            customMaxMbText = "",
-        )
+        val bad = filterSniffItems(items, filter = SniffFilter(minMbText = "abc"))
         org.junit.Assert.assertEquals(2, bad.shown.size)
-        org.junit.Assert.assertTrue(parseSniffCustomSizeMb("50", "10").error != null)
+        org.junit.Assert.assertTrue(parseSniffSizeRangeMb("50", "10").error != null)
     }
 
     @org.junit.Test
@@ -367,7 +359,7 @@ class SniffFilterTest {
             item("dog.mp3", SniffKind.AUDIO, 5),
             item("cat.jpg", SniffKind.IMAGE, 2),
         )
-        val out = filterSniffItems(items, kind = SniffKind.VIDEO, query = "cat")
+        val out = filterSniffItems(items, filter = SniffFilter(kinds = setOf(SniffKind.VIDEO)), query = "cat")
         org.junit.Assert.assertEquals(listOf("cat.mp4"), out.shown.map { it.fileName })
         val counts = sniffTypeCounts(items, query = "cat")
         org.junit.Assert.assertEquals(2, counts[null])

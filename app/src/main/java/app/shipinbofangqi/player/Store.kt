@@ -9,9 +9,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 data class Settings(
+    // v1.4.0 已删：主色/跟随壁纸、默认倍速、音量增强、音频/字幕延迟、
+    // 画质滤镜。旧版本存的这些键读的时候直接忽略，下次保存时自动清掉。
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val colorChoice: ColorChoice = ColorChoice.BLUE,
-    val defaultSpeed: Float = 1.0f,
     val autoNext: Boolean = true,
     val rememberProgress: Boolean = true,
     val gesturesEnabled: Boolean = true,
@@ -30,24 +30,17 @@ data class Settings(
     val uiScale: Float = 1.0f,
     // ---- v1.2.0 新增 ----
     val decoderChoice: DecoderChoice = DecoderChoice.AUTO,
-    val audioDelayMs: Int = 0,
-    val subtitleDelayMs: Int = 0,
     val subtitleColorArgb: Long = 0xFFFFFFFFL,
     val subtitleOutline: Boolean = true,
     val subtitleBackground: Boolean = false,
     val subtitleBottomPct: Int = 8,
-    val volumeBoostPct: Int = 100,
     val showClockBattery: Boolean = false,
     val pipEnabled: Boolean = false,
     val bgAudioEnabled: Boolean = false,
     val screenshotEnabled: Boolean = false,
     val rememberPerVideo: Boolean = true,
-    val filterBrightness: Int = 0,
-    val filterContrast: Int = 0,
-    val filterSaturation: Int = 0,
     val gridView: Boolean = false,
     val newVideoNotify: Boolean = false,
-    val browserTextZoom: Int = 100,
     // ---- v1.3.0 新增 ----
     val gestureSensitivity: Float = 1.0f,
     val longPressSpeed: Float = 2.0f,
@@ -89,6 +82,8 @@ class Store(context: Context) {
 
     /** 记录进度；看完了就删掉记录（最近里不再显示、也不续播）。 */
     fun saveProgress(item: VideoItem, positionMs: Long, durationMs: Long) {
+        // 隐私空间进度只存加密清单，普通记录里绝不落盘标题/地址。
+        if (item.id.startsWith("vault:") || item.folderPath == "vault") return
         if (!settings.rememberProgress) return
         val next = progress.toMutableMap()
         if (isFinished(positionMs, durationMs) || positionMs <= 1_000) {
@@ -108,6 +103,20 @@ class Store(context: Context) {
         } else next
         progress = trimmed
         saveProgressMap(trimmed)
+    }
+
+    /** 旧版本误存到普通记录里的隐私进度，解锁后迁入加密清单再删。 */
+    fun vaultProgressRecords(): List<ProgressRecord> = progress.values.filter {
+        it.item.id.startsWith("vault:") || it.item.folderPath == "vault"
+    }
+
+    fun removeProgressRecords(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val next = progress.filterKeys { it !in ids }
+        if (next.size != progress.size) {
+            progress = next
+            saveProgressMap(next)
+        }
     }
 
     /** 视频被删/移入隐私空间后，清掉收藏和最近里的残留。 */
@@ -155,8 +164,6 @@ class Store(context: Context) {
             val o = JSONObject(s)
             Settings(
                 themeMode = enumOr(o.optString("themeMode"), ThemeMode.SYSTEM),
-                colorChoice = enumOr(o.optString("colorChoice"), ColorChoice.BLUE),
-                defaultSpeed = clampSpeed(o.optDouble("defaultSpeed", 1.0).toFloat()),
                 autoNext = o.optBoolean("autoNext", true),
                 rememberProgress = o.optBoolean("rememberProgress", true),
                 gesturesEnabled = o.optBoolean("gesturesEnabled", true),
@@ -174,24 +181,17 @@ class Store(context: Context) {
                 orientationMode = enumOr(o.optString("orientationMode"), OrientationMode.AUTO),
                 uiScale = o.optDouble("uiScale", 1.0).toFloat().coerceIn(0.8f, 1.3f),
                 decoderChoice = enumOr(o.optString("decoderChoice"), DecoderChoice.AUTO),
-                audioDelayMs = o.optInt("audioDelayMs", 0).coerceIn(-5000, 5000),
-                subtitleDelayMs = o.optInt("subtitleDelayMs", 0).coerceIn(-10000, 10000),
                 subtitleColorArgb = o.optLong("subtitleColorArgb", 0xFFFFFFFFL),
                 subtitleOutline = o.optBoolean("subtitleOutline", true),
                 subtitleBackground = o.optBoolean("subtitleBackground", false),
                 subtitleBottomPct = o.optInt("subtitleBottomPct", 8).coerceIn(0, 40),
-                volumeBoostPct = o.optInt("volumeBoostPct", 100).coerceIn(100, 200),
                 showClockBattery = o.optBoolean("showClockBattery", false),
                 pipEnabled = o.optBoolean("pipEnabled", false),
                 bgAudioEnabled = o.optBoolean("bgAudioEnabled", false),
                 screenshotEnabled = o.optBoolean("screenshotEnabled", false),
                 rememberPerVideo = o.optBoolean("rememberPerVideo", true),
-                filterBrightness = o.optInt("filterBrightness", 0).coerceIn(-50, 50),
-                filterContrast = o.optInt("filterContrast", 0).coerceIn(-50, 50),
-                filterSaturation = o.optInt("filterSaturation", 0).coerceIn(-100, 100),
                 gridView = o.optBoolean("gridView", false),
                 newVideoNotify = o.optBoolean("newVideoNotify", false),
-                browserTextZoom = o.optInt("browserTextZoom", 100).coerceIn(50, 200),
                 gestureSensitivity = o.optDouble("gestureSensitivity", 1.0).toFloat().coerceIn(0.5f, 2.0f),
                 longPressSpeed = clampSpeed(o.optDouble("longPressSpeed", 2.0).toFloat()),
             )
@@ -201,8 +201,6 @@ class Store(context: Context) {
     private fun saveSettings(s: Settings) {
         val o = JSONObject().apply {
             put("themeMode", s.themeMode.name)
-            put("colorChoice", s.colorChoice.name)
-            put("defaultSpeed", s.defaultSpeed.toDouble())
             put("autoNext", s.autoNext)
             put("rememberProgress", s.rememberProgress)
             put("gesturesEnabled", s.gesturesEnabled)
@@ -220,24 +218,17 @@ class Store(context: Context) {
             put("orientationMode", s.orientationMode.name)
             put("uiScale", s.uiScale.toDouble())
             put("decoderChoice", s.decoderChoice.name)
-            put("audioDelayMs", s.audioDelayMs)
-            put("subtitleDelayMs", s.subtitleDelayMs)
             put("subtitleColorArgb", s.subtitleColorArgb)
             put("subtitleOutline", s.subtitleOutline)
             put("subtitleBackground", s.subtitleBackground)
             put("subtitleBottomPct", s.subtitleBottomPct)
-            put("volumeBoostPct", s.volumeBoostPct)
             put("showClockBattery", s.showClockBattery)
             put("pipEnabled", s.pipEnabled)
             put("bgAudioEnabled", s.bgAudioEnabled)
             put("screenshotEnabled", s.screenshotEnabled)
             put("rememberPerVideo", s.rememberPerVideo)
-            put("filterBrightness", s.filterBrightness)
-            put("filterContrast", s.filterContrast)
-            put("filterSaturation", s.filterSaturation)
             put("gridView", s.gridView)
             put("newVideoNotify", s.newVideoNotify)
-            put("browserTextZoom", s.browserTextZoom)
             put("gestureSensitivity", s.gestureSensitivity.toDouble())
             put("longPressSpeed", s.longPressSpeed.toDouble())
         }

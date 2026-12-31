@@ -16,7 +16,9 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -47,6 +49,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -84,6 +87,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitAll
@@ -109,18 +113,24 @@ fun CoverImage(
 ) {
     val context = LocalContext.current
     // 首帧先查内存缓存：命中直接显示，不闪一下占位图
-    var bitmap by remember(item.id, coverMode, targetWidthPx) {
+    var bitmap by remember(
+        item.id, item.uriString, item.sizeBytes, item.durationMs,
+        coverMode, targetWidthPx,
+    ) {
         mutableStateOf(peekThumbnail(item, coverMode, targetWidthPx))
     }
 
-    LaunchedEffect(item.id, coverMode, targetWidthPx, deferLoad) {
+    LaunchedEffect(
+        item.id, item.uriString, item.sizeBytes, item.durationMs,
+        coverMode, targetWidthPx, deferLoad,
+    ) {
         if (coverMode == CoverMode.HIDDEN) {
             bitmap = null
             return@LaunchedEffect
         }
         if (bitmap != null) return@LaunchedEffect
         if (deferLoad) return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) {
+        suspend fun loadOnce(): Bitmap? = withContext(Dispatchers.IO) {
             runCatching {
                 if (coverMode == CoverMode.BLUR) {
                     blurredThumbnail(context, item, targetWidthPx)
@@ -129,6 +139,13 @@ fun CoverImage(
                 }
             }.getOrNull()
         }
+        var loaded = loadOnce()
+        if (loaded == null) {
+            // 继续观看首张偶发占位多是旧记录/瞬时读不到，稍等再试一次。
+            delay(600)
+            loaded = loadOnce()
+        }
+        bitmap = loaded
     }
     // 封面到了轻轻淡入；一开始就在缓存里的不动画（首帧不空白）
     val coverAlpha by animateFloatAsState(
@@ -140,7 +157,7 @@ fun CoverImage(
     Box(
         modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
         val bmp = bitmap
@@ -247,15 +264,25 @@ fun VideoRow(
     val isFav = store.isFavorite(item.id)
     var menuOpen by remember(item.id) { mutableStateOf(false) }
     var showDetail by remember(item.id) { mutableStateOf(false) }
+    val rowShape = RoundedCornerShape(16.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer
-                else Color.Transparent
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .clip(rowShape)
+            .then(
+                if (selected) {
+                    Modifier.border(
+                        1.5.dp,
+                        MaterialTheme.colorScheme.primary,
+                        rowShape,
+                    )
+                } else {
+                    Modifier
+                }
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 16.dp, vertical = 7.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 刚开始（≤1%）和快看完（≥99%）就不显示进度条，免得只剩小圆点像坏了
@@ -467,12 +494,20 @@ private fun VideoGridCell(
     var menuOpen by remember(item.id) { mutableStateOf(false) }
     var showDetail by remember(item.id) { mutableStateOf(false) }
     val showProgress = progressFractionValue > 0.01f && progressFractionValue < 0.99f
+    val cellShape = RoundedCornerShape(16.dp)
     Column(
         modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer
-                else Color.Transparent
+            .clip(cellShape)
+            .then(
+                if (selected) {
+                    Modifier.border(
+                        1.5.dp,
+                        MaterialTheme.colorScheme.primary,
+                        cellShape,
+                    )
+                } else {
+                    Modifier
+                }
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(6.dp),
@@ -969,19 +1004,22 @@ private fun VideoActionList(
         if (selectionMode) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                color = Color(0xFF23262B),
+                contentColor = Color.White,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
             ) {
                 Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                    Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         "已选 ${selectedIds.size} 个",
                         style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
@@ -989,24 +1027,36 @@ private fun VideoActionList(
                             addToPlaylistItems =
                                 visible.filter { it.id in selectedIds }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("加入列表") }
+                        contentPadding = PaddingValues(horizontal = 5.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = Color(0xFF9CCBFF),
+                        ),
+                    ) { Text("加入列表", maxLines = 1, softWrap = false) }
                     TextButton(
                         onClick = {
                             vaultItems = visible.filter { it.id in selectedIds }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("移入隐私空间") }
+                        contentPadding = PaddingValues(horizontal = 5.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = Color(0xFF9CCBFF),
+                        ),
+                    ) { Text("隐私空间", maxLines = 1, softWrap = false) }
                     TextButton(
                         onClick = {
                             deleteConfirm = visible.filter { it.id in selectedIds }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("删除") }
+                        contentPadding = PaddingValues(horizontal = 5.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = Color(0xFFFFB4AB),
+                        ),
+                    ) { Text("删除", maxLines = 1, softWrap = false) }
                     TextButton(
                         onClick = { selectedIds = emptySet() },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("取消") }
+                        contentPadding = PaddingValues(horizontal = 5.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = Color(0xFFD0D4DA),
+                        ),
+                    ) { Text("取消", maxLines = 1, softWrap = false) }
                 }
             }
         }
@@ -1211,6 +1261,29 @@ fun continueWatchingList(
     .sortedByDescending { it.lastPlayedAt }
     .take(limit.coerceAtLeast(0))
 
+/**
+ * 继续观看记录可能是旧扫描留下的：优先换成当前资料库里的同一视频，
+ * 封面和播放都用新地址/新元数据；id 保留旧记录的，续播进度还能对上。
+ */
+internal fun resolveContinueItem(
+    record: ProgressRecord,
+    videos: List<VideoItem>,
+): VideoItem {
+    val item = record.item
+    val match = videos.firstOrNull { it.id == item.id }
+        ?: videos.firstOrNull {
+            item.uriString.isNotBlank() && it.uriString == item.uriString
+        }
+        ?: videos.firstOrNull {
+            item.filePath.isNotBlank() && it.filePath == item.filePath
+        }
+        ?: videos.firstOrNull {
+            item.sizeBytes > 0 && it.title == item.title &&
+                it.sizeBytes == item.sizeBytes
+        }
+    return match?.copy(id = item.id) ?: item
+}
+
 /** 还剩多少没看完（时长未知返回 0，界面改显示看到哪）。 */
 fun continueRemainingMs(record: ProgressRecord): Long =
     if (record.durationMs > 0) {
@@ -1224,6 +1297,7 @@ fun continueRemainingMs(record: ProgressRecord): Long =
 @Composable
 private fun ContinueWatchingRow(
     store: Store,
+    videos: List<VideoItem> = emptyList(),
     onPlay: (List<VideoItem>, Int) -> Unit,
 ) {
     val records = remember(store.progress, store.continueDismissed) {
@@ -1246,7 +1320,7 @@ private fun ContinueWatchingRow(
                 key = { it.item.id },
                 contentType = { "continue" },
             ) { record ->
-                val item = record.item
+                val item = resolveContinueItem(record, videos)
                 val fraction = progressFraction(record.positionMs, record.durationMs)
                 Column(
                     Modifier
@@ -1441,7 +1515,7 @@ fun VideosTab(
         }
 
         if (searchQuery.isEmpty()) {
-            ContinueWatchingRow(store = store, onPlay = onPlay)
+            ContinueWatchingRow(store = store, videos = videos, onPlay = onPlay)
         }
 
         // 排序收成一个按钮：显示当前排序，点开选；网格/列表也在里面

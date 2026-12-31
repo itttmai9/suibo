@@ -295,13 +295,22 @@ private fun statusText(task: DownloadTask): String = when (task.status) {
 
 private fun pauseTask(task: DownloadTask) {
     val current = TaskStore.byId(task.id) ?: return
+    if (current.status != TaskStatus.QUEUED &&
+        current.status != TaskStatus.PARSING &&
+        current.status != TaskStatus.DOWNLOADING
+    ) {
+        return
+    }
     current.status = TaskStatus.PAUSED
     current.speedBps = 0
     TaskStore.update(current, persistNow = true)
+    // 立刻断开正在下的网络连接，不等当前分片下完；已下的分片保留，继续时续传
+    Engine.cancelConnections(task.id)
 }
 
 private fun resumeTask(context: Context, task: DownloadTask) {
     val current = TaskStore.byId(task.id) ?: return
+    if (current.status == TaskStatus.DONE) return
     current.status = TaskStatus.QUEUED
     current.error = ""
     current.retryCount = 0
@@ -318,6 +327,7 @@ private fun deleteTasks(context: Context, tasks: List<DownloadTask>) {
             current.status = TaskStatus.CANCELLED
             TaskStore.update(current, persistNow = true)
         }
+        Engine.cancelConnections(task.id)
     }
     val removed = TaskStore.removeMany(tasks.map { it.id })
     Engine.deleteWorkDirs(context, removed)
@@ -334,7 +344,12 @@ fun DownloadTab(
 ) {
     val context = LocalContext.current
     remember(context, demo) {
-        if (!demo) TaskStore.init(context.applicationContext)
+        if (!demo) {
+            TaskStore.init(context.applicationContext)
+            // 清晰度设置已删，固定最高清：旧值改回最高，下载引擎读到的就是最高
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .edit().putString("quality", "highest").apply()
+        }
         true
     }
     val realTasks by TaskStore.tasks.collectAsState()
@@ -345,6 +360,9 @@ fun DownloadTab(
     var filter by remember { mutableStateOf("all") }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteAll by remember { mutableStateOf(false) }
+    var showClearFinished by remember { mutableStateOf(false) }
+    // 待确认删除的任务（单个/多选都走这里，确认了才真删）
+    var pendingDelete by remember { mutableStateOf<List<DownloadTask>?>(null) }
     var vaultTasks by remember { mutableStateOf<List<DownloadTask>?>(null) }
     val showAddState = remember { mutableStateOf(false) }
     val clipUrlState = remember { mutableStateOf<String?>(null) }
@@ -376,9 +394,12 @@ fun DownloadTab(
     }
 
     fun act(task: DownloadTask, action: String) {
+        if (action == "delete") {
+            pendingDelete = listOf(task)
+            return
+        }
         if (demo) {
             demoTasks = when (action) {
-                "delete" -> demoTasks.filter { it.id != task.id }
                 "pause" -> demoTasks.map {
                     if (it.id == task.id) it.copy(status = TaskStatus.PAUSED, speedBps = 0) else it
                 }
@@ -393,7 +414,6 @@ fun DownloadTab(
         when (action) {
             "pause" -> pauseTask(task)
             "resume", "retry" -> resumeTask(context, task)
-            "delete" -> deleteTasks(context, listOf(task))
         }
     }
 
@@ -481,9 +501,8 @@ fun DownloadTab(
             ) {
                 Text(
                     buildString {
-                        append("共 ${tasks.size} 个任务")
+                        append("${tasks.size}个任务")
                         if (downloadingCount > 0) {
-                            append(" · $downloadingCount 个下载中")
                             // 全部下完预估：下载中+等待的剩余字节 / 当前总速度
                             val active = tasks.filter {
                                 it.status == TaskStatus.DOWNLOADING ||
@@ -498,7 +517,7 @@ fun DownloadTab(
                             }
                             if (totalSpeed > 0 && remainBytes > 0) {
                                 append(
-                                    " · 全部下完约 " +
+                                    " · 全部下完约" +
                                         Parsers.formatEtaApprox(remainBytes / totalSpeed),
                                 )
                             } else {
@@ -508,44 +527,36 @@ fun DownloadTab(
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )
                 if (tasks.isNotEmpty()) {
                     TextButton(
                         onClick = {
-                            if (demo) {
-                                val before = demoTasks.size
-                                demoTasks = demoTasks.filter {
-                                    it.status != TaskStatus.DONE &&
-                                        it.status != TaskStatus.CANCELLED
-                                }
-                                if (demoTasks.size < before) {
-                                    Toast.makeText(
-                                        context,
-                                        "已清空 ${before - demoTasks.size} 个已完成任务",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            } else {
-                                val removed = TaskStore.clearFinished()
-                                Engine.deleteWorkDirs(context, removed)
-                                if (removed.isNotEmpty()) {
-                                    Toast.makeText(
-                                        context,
-                                        "已清空 ${removed.size} 个已完成任务",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
+                            val finishedCount = tasks.count {
+                                it.status == TaskStatus.DONE ||
+                                    it.status == TaskStatus.CANCELLED
                             }
-                            selected = emptySet()
+                            if (finishedCount == 0) {
+                                Toast.makeText(
+                                    context, "没有已完成的任务",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                showClearFinished = true
+                            }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("清空已完成") }
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                    ) { Text("清空已完成", maxLines = 1) }
                     TextButton(
                         onClick = { showDeleteAll = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                     ) {
-                        Text("全部删除", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "全部删除",
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 1,
+                        )
                     }
                 }
             } else {
@@ -658,14 +669,7 @@ fun DownloadTab(
                                 contentPadding = PaddingValues(horizontal = 0.dp),
                             ) { Text("移入隐私空间", maxLines = 1) }
                             TextButton(
-                                onClick = {
-                                    if (demo) {
-                                        demoTasks = demoTasks.filter { it.id !in selected }
-                                    } else {
-                                        deleteTasks(context, selectedTasks)
-                                    }
-                                    selected = emptySet()
-                                },
+                                onClick = { pendingDelete = selectedTasks },
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 0.dp),
                             ) { Text("删除", maxLines = 1) }
@@ -769,6 +773,98 @@ fun DownloadTab(
         )
     }
 
+    pendingDelete?.let { list ->
+        val anyDone = list.any { it.status == TaskStatus.DONE }
+        val anyUnfinished = list.any { it.status != TaskStatus.DONE }
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = {
+                Text(
+                    if (list.size == 1) "删除这个任务？" else "删除这 ${list.size} 个任务？",
+                )
+            },
+            text = {
+                Text(
+                    buildString {
+                        if (list.size == 1) {
+                            append("「${list[0].displayTitle()}」\n")
+                        }
+                        if (anyUnfinished) {
+                            append("还没下完的任务会停下来，已下载的临时文件一起清掉。")
+                        }
+                        if (anyDone) {
+                            append("已经下载完成的文件不会删，还在保存位置里，只删列表里的任务记录。")
+                        }
+                    },
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingDelete = null
+                    if (demo) {
+                        val ids = list.map { it.id }.toSet()
+                        demoTasks = demoTasks.filter { it.id !in ids }
+                    } else {
+                        deleteTasks(context, list)
+                    }
+                    selected = selected - list.map { it.id }.toSet()
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showClearFinished) {
+        val finishedCount = tasks.count {
+            it.status == TaskStatus.DONE || it.status == TaskStatus.CANCELLED
+        }
+        AlertDialog(
+            onDismissRequest = { showClearFinished = false },
+            title = { Text("清空已完成？") },
+            text = {
+                Text(
+                    "将清空 $finishedCount 个已完成/已取消的任务记录。" +
+                        "\n已经下载完成的文件不会删，还在保存位置里。",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showClearFinished = false
+                    if (demo) {
+                        val before = demoTasks.size
+                        demoTasks = demoTasks.filter {
+                            it.status != TaskStatus.DONE &&
+                                it.status != TaskStatus.CANCELLED
+                        }
+                        if (demoTasks.size < before) {
+                            Toast.makeText(
+                                context,
+                                "已清空 ${before - demoTasks.size} 个已完成任务",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    } else {
+                        val removed = TaskStore.clearFinished()
+                        Engine.deleteWorkDirs(context, removed)
+                        if (removed.isNotEmpty()) {
+                            Toast.makeText(
+                                context,
+                                "已清空 ${removed.size} 个已完成任务",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                    selected = emptySet()
+                }) { Text("清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearFinished = false }) { Text("取消") }
+            },
+        )
+    }
+
     if (showDeleteAll) {
         AlertDialog(
             onDismissRequest = { showDeleteAll = false },
@@ -786,7 +882,10 @@ fun DownloadTab(
                     if (demo) {
                         demoTasks = emptyList()
                     } else {
-                        TaskStore.tasks.value.forEach { it.status = TaskStatus.CANCELLED }
+                        TaskStore.tasks.value.forEach {
+                            it.status = TaskStatus.CANCELLED
+                            Engine.cancelConnections(it.id)
+                        }
                         val removed = TaskStore.removeAll()
                         Engine.deleteWorkDirs(context, removed)
                         Engine.sweepOrphanWorkDirs(context)
@@ -1025,7 +1124,7 @@ private fun DownloadTaskCard(
                     ) {
                         append(" · ${(task.progress * 100).toInt()}%")
                         if (task.segmentsTotal > 0) {
-                            append(" · 已下 ${task.segmentsDone}/${task.segmentsTotal} 块")
+                            append(" · ${task.segmentsDone}/${task.segmentsTotal}块")
                         }
                     }
                     if (task.saveToVault && task.status != TaskStatus.DONE) {
@@ -1044,10 +1143,10 @@ private fun DownloadTaskCard(
                     line1,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    maxLines = 2,
                 )
-                // 第二行：已下/总大小 · 速度 · 还剩多久
+                // 第二行：已下/总大小 · 速度；第三行：还剩多久。
+                // 分行显示、不截断，预估时间一定看得全
                 if (task.status == TaskStatus.DOWNLOADING ||
                     task.status == TaskStatus.PAUSED
                 ) {
@@ -1057,27 +1156,32 @@ private fun DownloadTaskCard(
                         if (task.speedBps > 0) {
                             append(" · ${formatSize(task.speedBps)}/s")
                         }
-                        if (task.status == TaskStatus.DOWNLOADING) {
-                            val remain = Parsers.remainingSeconds(
-                                task.downloadedBytes, task.totalBytes,
-                                task.progress, task.speedBps,
-                            )
-                            if (remain >= 0) {
-                                append(" · 还剩约 ${Parsers.formatEtaApprox(remain)}")
-                            } else {
-                                append(" · 计算中")
-                            }
-                        }
                     }
                     Text(
                         line2,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (task.status == TaskStatus.DOWNLOADING) {
+                        val remain = Parsers.remainingSeconds(
+                            task.downloadedBytes, task.totalBytes,
+                            task.progress, task.speedBps,
+                        )
+                        Text(
+                            if (remain >= 0) {
+                                "还剩约 ${Parsers.formatEtaApprox(remain)}"
+                            } else {
+                                "还剩多久计算中"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                if (task.error.isNotBlank()) {
+                // 「已存入隐私空间」状态行已说过，error 里重复的那份不显示
+                if (task.error.isNotBlank() &&
+                    !(task.status == TaskStatus.DONE && task.error == "已存入隐私空间")
+                ) {
                     Text(
                         task.error,
                         style = MaterialTheme.typography.bodySmall,
@@ -1147,13 +1251,13 @@ private fun DownloadTaskCard(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 when {
-                                    task.saveToVault && task.savedUri.isBlank() ->
-                                        "已存入隐私空间"
+                                    task.saveToVault && task.savedUri.isBlank() -> "打开"
                                     task.kind == "video" || task.kind == "audio" ->
                                         "播放"
                                     else -> "打开"
                                 },
                                 maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -1167,7 +1271,7 @@ private fun DownloadTaskCard(
                             Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("删除")
+                        Text("删除", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -1449,9 +1553,11 @@ private fun DownloadCustomNumberRow(
 fun DownloadSettingsGroup(onExpectExternalUi: (Boolean) -> Unit) {
     val context = LocalContext.current
     val prefs = remember {
-        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE).also {
+            // 清晰度设置已删，固定最高清，旧值直接覆盖
+            it.edit().putString("quality", "highest").apply()
+        }
     }
-    var quality by remember { mutableStateOf(prefs.getString("quality", "highest") ?: "highest") }
     var concurrency by remember {
         mutableStateOf(prefs.getInt("concurrency", 2).coerceIn(1, 10))
     }
@@ -1531,22 +1637,6 @@ fun DownloadSettingsGroup(onExpectExternalUi: (Boolean) -> Unit) {
     }
 
     DownloadSettingCard {
-        DownloadLabelRow("清晰度") {
-            listOf(
-                "highest" to "最高清", "720" to "720p",
-                "480" to "480p", "direct" to "直链",
-            ).forEach { (value, label) ->
-                AppChip(
-                    selected = quality == value,
-                    onClick = {
-                        quality = value
-                        prefs.edit().putString("quality", value).apply()
-                    },
-                    label = label,
-                )
-            }
-        }
-        Spacer(Modifier.height(10.dp))
         DownloadLabelRow("同时下载数") {
             listOf(1, 2, 3).forEach { value ->
                 AppChip(

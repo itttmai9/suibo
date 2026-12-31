@@ -1,6 +1,5 @@
 package app.shipinbofangqi.player
 
-import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -34,13 +33,10 @@ import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,7 +44,7 @@ import androidx.compose.ui.unit.sp
 
 /**
  * MD3 Expressive 主题：Expressive 的形状和动效，颜色克制。
- * 默认蓝色主色，文字只用黑/白/灰，不出现紫色字。
+ * 主色固定蓝色（不再可选、不跟随壁纸），文字只用黑/白/灰，不出现紫色字。
  */
 private data class Seed(
     val primary: Color,
@@ -60,35 +56,15 @@ private data class Seed(
     val onPrimaryContainerDark: Color,
 )
 
-private val SEEDS = mapOf(
-    ColorChoice.BLUE to Seed(
-        primary = Color(0xFF1B6EF3), onPrimary = Color.White,
-        primaryContainerLight = Color(0xFFD8E6FE), onPrimaryContainerLight = Color(0xFF0A2E66),
-        primaryDark = Color(0xFF9DBEFF), primaryContainerDark = Color(0xFF174A9E),
-        onPrimaryContainerDark = Color(0xFFD8E6FE),
-    ),
-    ColorChoice.GREEN to Seed(
-        primary = Color(0xFF1E8A4C), onPrimary = Color.White,
-        primaryContainerLight = Color(0xFFCDEED8), onPrimaryContainerLight = Color(0xFF06381C),
-        primaryDark = Color(0xFF8FD8AC), primaryContainerDark = Color(0xFF145C32),
-        onPrimaryContainerDark = Color(0xFFCDEED8),
-    ),
-    ColorChoice.ORANGE to Seed(
-        primary = Color(0xFFE56A00), onPrimary = Color.White,
-        primaryContainerLight = Color(0xFFFFE3CC), onPrimaryContainerLight = Color(0xFF5C2A00),
-        primaryDark = Color(0xFFFFB27A), primaryContainerDark = Color(0xFF8A4200),
-        onPrimaryContainerDark = Color(0xFFFFE3CC),
-    ),
-    ColorChoice.PINK to Seed(
-        primary = Color(0xFFD6336C), onPrimary = Color.White,
-        primaryContainerLight = Color(0xFFFFDCE8), onPrimaryContainerLight = Color(0xFF5C0F2B),
-        primaryDark = Color(0xFFFFA8C5), primaryContainerDark = Color(0xFF8A1F47),
-        onPrimaryContainerDark = Color(0xFFFFDCE8),
-    ),
+private val BLUE_SEED = Seed(
+    primary = Color(0xFF1B6EF3), onPrimary = Color.White,
+    primaryContainerLight = Color(0xFFD8E6FE), onPrimaryContainerLight = Color(0xFF0A2E66),
+    primaryDark = Color(0xFF9DBEFF), primaryContainerDark = Color(0xFF174A9E),
+    onPrimaryContainerDark = Color(0xFFD8E6FE),
 )
 
-private fun schemeFor(choice: ColorChoice, dark: Boolean): ColorScheme {
-    val seed = SEEDS[choice] ?: SEEDS.getValue(ColorChoice.BLUE)
+private fun schemeFor(dark: Boolean): ColorScheme {
+    val seed = BLUE_SEED
     return if (!dark) {
         lightColorScheme(
             primary = seed.primary,
@@ -166,15 +142,8 @@ fun VideoPlayerTheme(settings: Settings, content: @Composable () -> Unit) {
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val context = LocalContext.current
-    val scheme = if (settings.colorChoice == ColorChoice.WALLPAPER &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    ) {
-        // 跟随壁纸是用户在设置里主动选的；默认蓝色
-        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        schemeFor(settings.colorChoice, dark)
-    }
+    // 旧版本存的主色/跟随壁纸选择一律忽略，固定蓝色
+    val scheme = schemeFor(dark)
     MaterialExpressiveTheme(
         colorScheme = scheme,
         motionScheme = MotionScheme.expressive(),

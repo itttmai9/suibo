@@ -36,6 +36,26 @@ class VaultTest {
     }
 
     @Test
+    fun rsaWrapFileKey_roundtrip() {
+        // 锁着移入：公钥包文件密钥，私钥解开；错私钥解不开
+        val (publicBytes, privateBytes) = VaultCrypto.generateRsaKeyPair()
+        val fileKey = VaultCrypto.randomBytes(32)
+        val wrapped = VaultCrypto.rsaWrapFileKey(publicBytes, fileKey)
+        assertArrayEquals(fileKey, VaultCrypto.rsaUnwrapFileKey(privateBytes, wrapped))
+        val (_, otherPrivate) = VaultCrypto.generateRsaKeyPair()
+        assertFails { VaultCrypto.rsaUnwrapFileKey(otherPrivate, wrapped) }
+        // 条目里的包裹密钥序列化往返不丢
+        val entry = VaultEntry(
+            id = "e1", name = "a.mp4", kind = VaultKind.VIDEO, sizeBytes = 10,
+            wrappedFileKey = java.util.Base64.getEncoder().encodeToString(wrapped),
+        )
+        val (parsed, _) = VaultCrypto.entriesFromJson(
+            VaultCrypto.entriesToJson(listOf(entry), emptyMap()),
+        )
+        assertEquals(entry.wrappedFileKey, parsed.single().wrappedFileKey)
+    }
+
+    @Test
     fun cryptoRoundtrip_emptyAndSmall() {
         val key = VaultCrypto.randomBytes(32)
         for (size in intArrayOf(0, 1, 100, VaultCrypto.CHUNK_BYTES - 1, VaultCrypto.CHUNK_BYTES)) {
@@ -175,6 +195,9 @@ class VaultTest {
                 width = 3840, height = 2160, mimeType = "video/mp4",
                 originalPath = "/storage/emulated/0/DCIM/旅行/海边.mp4",
                 addedAt = 1_767_000_000_000,
+                progressPositionMs = 754_000,
+                progressDurationMs = 2_430_000,
+                progressUpdatedAt = 1_767_000_100_000,
             ),
             VaultEntry(
                 id = "b2", name = "引号\"反斜杠\\换行\n制表\t.flac", kind = VaultKind.MUSIC,
@@ -199,7 +222,7 @@ class VaultTest {
 
     @Test
     fun recovery_interruptedImportCleansHalfDone() {
-        // 加密到一半被杀：临时文件 + 孤儿加密文件删掉，journal 清掉，原文件没动过
+        // 加密到一半被杀：临时文件删掉，完整加密文件找回，journal 清掉
         val journal = listOf(
             VaultJournalEntry(
                 op = "import", entryId = "x1", tempName = "x1.part",
@@ -211,7 +234,7 @@ class VaultTest {
             tempNames = setOf("x1.part"), pendingNames = emptySet(),
         )
         assertTrue(actions.any { it.type == VaultRecoveryActionType.DELETE_TEMP && it.tempName == "x1.part" })
-        assertTrue(actions.any { it.type == VaultRecoveryActionType.DELETE_BLOB && it.entryId == "x1" })
+        assertTrue(actions.any { it.type == VaultRecoveryActionType.REBUILD_ORPHAN && it.entryId == "x1" })
         assertTrue(actions.any { it.type == VaultRecoveryActionType.DROP_JOURNAL && it.entryId == "x1" })
     }
 
@@ -237,12 +260,12 @@ class VaultTest {
         )
         // 已存入未删原文件：保留记录，加密文件不能删
         assertTrue(actions.any { it.type == VaultRecoveryActionType.KEEP_PENDING_DELETE && it.entryId == "keep1" })
-        assertTrue(actions.none { it.type == VaultRecoveryActionType.DELETE_BLOB && it.entryId == "keep1" })
+        assertTrue(actions.none { it.type == VaultRecoveryActionType.REBUILD_ORPHAN && it.entryId == "keep1" })
         // 待存入文件还在：保留；文件不见了：清记录
         assertTrue(actions.any { it.type == VaultRecoveryActionType.KEEP_PENDING_IMPORT && it.entryId == "p1" })
         assertTrue(actions.any { it.type == VaultRecoveryActionType.DROP_JOURNAL && it.entryId == "p2" })
-        // 孤儿加密文件和临时文件清掉
-        assertTrue(actions.any { it.type == VaultRecoveryActionType.DELETE_BLOB && it.entryId == "orphan" })
+        // 孤儿加密文件找回（绝不能删，可能是唯一一份），临时文件清掉
+        assertTrue(actions.any { it.type == VaultRecoveryActionType.REBUILD_ORPHAN && it.entryId == "orphan" })
         assertTrue(actions.any { it.type == VaultRecoveryActionType.DELETE_TEMP && it.tempName == "stray.part" })
     }
 

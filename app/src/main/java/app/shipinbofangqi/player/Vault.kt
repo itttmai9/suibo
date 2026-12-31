@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -24,6 +25,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -70,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -87,6 +91,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -100,14 +105,21 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -135,6 +147,12 @@ data class VaultEntry(
     val id: String, val name: String, val kind: VaultKind,
     val sizeBytes: Long, val durationMs: Long = 0, val width: Int = 0, val height: Int = 0,
     val mimeType: String = "", val originalPath: String = "", val addedAt: Long = 0,
+    /** 锁着移入时每文件密钥的公钥包裹（Base64）；空表示直接用保险箱钥匙加密。 */
+    val wrappedFileKey: String = "",
+    /** 观看进度只存在加密清单里，不进普通播放记录，避免明文落盘标题。 */
+    val progressPositionMs: Long = 0,
+    val progressDurationMs: Long = 0,
+    val progressUpdatedAt: Long = 0,
 )
 
 data class VaultImportItem(
@@ -184,6 +202,37 @@ object VaultCrypto {
     fun unwrapKey(kek: ByteArray, iv: ByteArray, wrapped: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(kek, "AES"), GCMParameterSpec(128, iv))
+        return cipher.doFinal(wrapped)
+    }
+
+    // ---- 非对称包裹：锁着也能移入 ----
+    // 公钥明文存配置，锁着时用它包每文件随机密钥；私钥被保险箱钥匙
+    // 包着存，解锁后才能解开。锁着只能往里放、看不了。
+
+    fun generateRsaKeyPair(): Pair<ByteArray, ByteArray> {
+        val generator = KeyPairGenerator.getInstance("RSA")
+        generator.initialize(2048, random)
+        val pair = generator.generateKeyPair()
+        return pair.public.encoded to pair.private.encoded
+    }
+
+    private fun oaepSpec() = OAEPParameterSpec(
+        "SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT,
+    )
+
+    fun rsaWrapFileKey(publicKeyBytes: ByteArray, fileKey: ByteArray): ByteArray {
+        val publicKey = KeyFactory.getInstance("RSA")
+            .generatePublic(X509EncodedKeySpec(publicKeyBytes))
+        val cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, publicKey, oaepSpec())
+        return cipher.doFinal(fileKey)
+    }
+
+    fun rsaUnwrapFileKey(privateKeyBytes: ByteArray, wrapped: ByteArray): ByteArray {
+        val privateKey = KeyFactory.getInstance("RSA")
+            .generatePrivate(PKCS8EncodedKeySpec(privateKeyBytes))
+        val cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+        cipher.init(Cipher.DECRYPT_MODE, privateKey, oaepSpec())
         return cipher.doFinal(wrapped)
     }
 
@@ -343,6 +392,10 @@ object VaultCrypto {
                 "width" to e.width, "height" to e.height,
                 "mimeType" to e.mimeType, "originalPath" to e.originalPath,
                 "addedAt" to e.addedAt, "sha" to (shaById[e.id] ?: ""),
+                "wrappedFileKey" to e.wrappedFileKey,
+                "progressPositionMs" to e.progressPositionMs,
+                "progressDurationMs" to e.progressDurationMs,
+                "progressUpdatedAt" to e.progressUpdatedAt,
             )
         }
         return JsonMini.write(linkedMapOf<String, Any?>("version" to 1, "entries" to list))
@@ -369,6 +422,10 @@ object VaultCrypto {
                 mimeType = m["mimeType"] as? String ?: "",
                 originalPath = m["originalPath"] as? String ?: "",
                 addedAt = (m["addedAt"] as? Number)?.toLong() ?: 0,
+                wrappedFileKey = m["wrappedFileKey"] as? String ?: "",
+                progressPositionMs = (m["progressPositionMs"] as? Number)?.toLong() ?: 0,
+                progressDurationMs = (m["progressDurationMs"] as? Number)?.toLong() ?: 0,
+                progressUpdatedAt = (m["progressUpdatedAt"] as? Number)?.toLong() ?: 0,
             )
             (m["sha"] as? String)?.takeIf { it.isNotBlank() }?.let { sha[id] = it }
         }
@@ -548,7 +605,7 @@ internal data class VaultJournalEntry(
 )
 
 internal enum class VaultRecoveryActionType {
-    DELETE_TEMP, DELETE_BLOB, KEEP_PENDING_DELETE, KEEP_PENDING_IMPORT, DROP_JOURNAL,
+    DELETE_TEMP, REBUILD_ORPHAN, KEEP_PENDING_DELETE, KEEP_PENDING_IMPORT, DROP_JOURNAL,
 }
 
 internal data class VaultRecoveryAction(
@@ -592,9 +649,11 @@ internal fun planVaultRecovery(
                         VaultRecoveryActionType.KEEP_PENDING_DELETE, entry.entryId, entry.tempName,
                     )
                 } else {
+                    // 清单里没有但加密文件在：可能是清单没写成，绝不能删，
+                    // 重建一条记录找回（原文件可能已经被删了，这是唯一一份）
                     if (entry.entryId in blobIds) {
                         actions += VaultRecoveryAction(
-                            VaultRecoveryActionType.DELETE_BLOB, entry.entryId,
+                            VaultRecoveryActionType.REBUILD_ORPHAN, entry.entryId,
                         )
                     }
                     actions += VaultRecoveryAction(
@@ -612,8 +671,10 @@ internal fun planVaultRecovery(
                     }
                 }
                 if (entry.entryId in blobIds && entry.entryId !in metaIds) {
+                    // blob 只在完整校验后才从临时文件改名过来，存在即完整；
+                    // 清单可能没写成，重建记录而不是删掉
                     actions += VaultRecoveryAction(
-                        VaultRecoveryActionType.DELETE_BLOB, entry.entryId,
+                        VaultRecoveryActionType.REBUILD_ORPHAN, entry.entryId,
                     )
                 }
                 actions += VaultRecoveryAction(
@@ -622,13 +683,13 @@ internal fun planVaultRecovery(
             }
         }
     }
-    // 没人认领的孤儿加密文件/临时文件（meta 里没有、journal 也没提）删掉，
-    // 它们对应的原文件都还在，不会丢东西。
+    // 没人认领的孤儿加密文件（meta 里没有、journal 也没提）：重建记录找回，
+    // 绝不能删——清单丢失/写坏时这可能是唯一一份。临时文件才删。
     for (blobId in blobIds) {
         if (blobId !in metaIds && blobId !in referencedBlobs &&
             journal.none { it.entryId == blobId }
         ) {
-            actions += VaultRecoveryAction(VaultRecoveryActionType.DELETE_BLOB, blobId)
+            actions += VaultRecoveryAction(VaultRecoveryActionType.REBUILD_ORPHAN, blobId)
         }
     }
     for (temp in tempNames) {
@@ -654,6 +715,28 @@ object Vault {
     internal var enrollDoneCallback: ((Boolean) -> Unit)? = null
 
     private val mutex = Mutex()
+    private val metaLock = Any()
+
+    /** 当前正在显示的隐私空间指纹框；离开页面/上锁时立刻取消，绝不留到别的页面。 */
+    @Volatile private var activeBiometricPrompt: BiometricPrompt? = null
+    private val lastProgressPersistAt = mutableMapOf<String, Long>()
+
+    internal fun registerBiometricPrompt(prompt: BiometricPrompt) {
+        activeBiometricPrompt = prompt
+    }
+
+    internal fun unregisterBiometricPrompt(prompt: BiometricPrompt) {
+        if (activeBiometricPrompt === prompt) activeBiometricPrompt = null
+    }
+
+    internal fun cancelBiometricPrompt() {
+        val prompt = activeBiometricPrompt ?: return
+        activeBiometricPrompt = null
+        runCatching { prompt.cancelAuthentication() }
+    }
+
+    /** 待存入处理防重入：解锁触发和进隐私空间页触发可能撞上，只跑一份。 */
+    private val pendingImportMutex = Mutex()
     @Volatile private var vaultKey: ByteArray? = null
     @Volatile private var entriesCache: List<VaultEntry> = emptyList()
     @Volatile private var shaCache: Map<String, String> = emptyMap()
@@ -662,6 +745,15 @@ object Vault {
     // 钥匙等播放结束（数据源关闭）再真正销毁，免得播到一半断掉。
     @Volatile private var openDataSources = 0
     @Volatile private var pendingKeyWipe = false
+    // 正在播放隐私空间视频的会话数。点播放离开隐私空间页会触发 lock()，
+    // 会话期间钥匙绝不能销毁：ExoPlayer 探测/拖进度/切解码会反复关开数据源，
+    // 一关就销毁钥匙，后面再也打不开（v1.3.1 空间内播不了的根因）。
+    @Volatile private var playbackSessions = 0
+    // 封面只放内存，上锁就清，明文封面不落盘
+    private val coverCache = object :
+        android.util.LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
 
     private const val BIO_ALIAS = "suibo_vault_bio"
     private const val MIN_PIN = 4
@@ -679,6 +771,9 @@ object Vault {
         File(vaultDir(context), "pending").apply { mkdirs() }
     private fun thumbsDir(context: Context): File =
         File(vaultDir(context), "thumbs").apply { mkdirs() }
+    /** 锁着移入的条目记录（解锁后合并进加密清单再删）。 */
+    private fun lockedEntriesDir(context: Context): File =
+        File(vaultDir(context), "locked-entries").apply { mkdirs() }
     private fun configFile(context: Context) = File(vaultDir(context), "vault.json")
     private fun metaFile(context: Context) = File(vaultDir(context), "meta.enc")
     private fun journalFile(context: Context) = File(vaultDir(context), "journal.json")
@@ -698,6 +793,10 @@ object Vault {
         var pinWrappedKey: ByteArray,
         var bioWrapIv: ByteArray? = null,
         var bioWrappedKey: ByteArray? = null,
+        // 锁着移入用：公钥明文存；私钥被保险箱钥匙包着存
+        var rsaPublicKey: ByteArray? = null,
+        var rsaPrivateWrapIv: ByteArray? = null,
+        var rsaPrivateWrapped: ByteArray? = null,
         var failCount: Int = 0,
         var lockoutUntil: Long = 0,
     )
@@ -718,6 +817,9 @@ object Vault {
                 salt = salt, pinWrapIv = iv, pinWrappedKey = wrapped,
                 bioWrapIv = unb64(root["bioWrapIv"] as? String),
                 bioWrappedKey = unb64(root["bioWrappedKey"] as? String),
+                rsaPublicKey = unb64(root["rsaPublicKey"] as? String),
+                rsaPrivateWrapIv = unb64(root["rsaPrivateWrapIv"] as? String),
+                rsaPrivateWrapped = unb64(root["rsaPrivateWrapped"] as? String),
                 failCount = (root["failCount"] as? Number)?.toInt() ?: 0,
                 lockoutUntil = (root["lockoutUntil"] as? Number)?.toLong() ?: 0,
             )
@@ -733,6 +835,9 @@ object Vault {
                 "pinWrappedKey" to b64(config.pinWrappedKey),
                 "bioWrapIv" to config.bioWrapIv?.let { b64(it) },
                 "bioWrappedKey" to config.bioWrappedKey?.let { b64(it) },
+                "rsaPublicKey" to config.rsaPublicKey?.let { b64(it) },
+                "rsaPrivateWrapIv" to config.rsaPrivateWrapIv?.let { b64(it) },
+                "rsaPrivateWrapped" to config.rsaPrivateWrapped?.let { b64(it) },
                 "failCount" to config.failCount,
                 "lockoutUntil" to config.lockoutUntil,
             ),
@@ -816,25 +921,115 @@ object Vault {
         if (list.size != before) writeJournal(context, list)
     }
 
+    /**
+     * 确保有非对称钥匙对（锁着移入用）。首次设置和每次解锁时调用：
+     * 老保险箱没有就现在生成补上，之后锁着也能移入。
+     * 私钥被保险箱钥匙包着存配置，改密码/指纹重绑都不影响它。
+     */
+    private fun ensureRsaKeyPair(context: Context, key: ByteArray) {
+        runCatching {
+            val config = readConfig(context) ?: return
+            if (config.rsaPublicKey != null && config.rsaPrivateWrapped != null &&
+                config.rsaPrivateWrapIv != null
+            ) return
+            val (publicBytes, privateBytes) = VaultCrypto.generateRsaKeyPair()
+            val (iv, wrapped) = VaultCrypto.wrapKey(key, privateBytes)
+            privateBytes.fill(0)
+            config.rsaPublicKey = publicBytes
+            config.rsaPrivateWrapIv = iv
+            config.rsaPrivateWrapped = wrapped
+            writeConfig(context, config)
+        }
+    }
+
+    /** 解锁状态下取出私钥（用完销毁）；没解锁/没钥匙对返回 null。 */
+    private fun rsaPrivateKey(context: Context): ByteArray? {
+        val key = vaultKey ?: return null
+        val config = readConfig(context) ?: return null
+        val iv = config.rsaPrivateWrapIv ?: return null
+        val wrapped = config.rsaPrivateWrapped ?: return null
+        return runCatching { VaultCrypto.unwrapKey(key, iv, wrapped) }.getOrNull()
+    }
+
+    /** 某条目的解密钥匙副本（用完销毁）：锁着移入的走私钥解包，其余用保险箱钥匙。 */
+    private fun entryKeyCopy(context: Context, entry: VaultEntry): ByteArray? {
+        if (entry.wrappedFileKey.isBlank()) return keyCopy()
+        val privateBytes = rsaPrivateKey(context) ?: return null
+        return try {
+            val wrapped = unb64(entry.wrappedFileKey) ?: return null
+            runCatching { VaultCrypto.rsaUnwrapFileKey(privateBytes, wrapped) }.getOrNull()
+        } finally {
+            privateBytes.fill(0)
+        }
+    }
+
+    /**
+     * 解锁后把锁着移入的条目记录合并进加密清单。合并前先验条目在不在，
+     * 记录文件删掉；blob 不见的记录丢弃（文件已不在，留着也没用）。
+     */
+    private fun mergeLockedEntries(context: Context) {
+        val dir = lockedEntriesDir(context)
+        val files = dir.listFiles()?.filter { it.name.endsWith(".json") } ?: return
+        if (files.isEmpty()) return
+        var changed = false
+        for (file in files) {
+            val parsed = runCatching {
+                val root = JsonMini.parse(file.readText()) as? Map<*, *> ?: return@runCatching null
+                val entryJson = root["entry"] as? String ?: return@runCatching null
+                VaultCrypto.entriesFromJson(entryJson)
+            }.getOrNull()
+            val entry = parsed?.first?.firstOrNull()
+            if (entry != null && blobFile(context, entry.id).exists() &&
+                entriesCache.none { it.id == entry.id }
+            ) {
+                entriesCache = listOf(entry) + entriesCache
+                shaCache = shaCache + parsed.second
+                changed = true
+            }
+            file.delete()
+        }
+        if (changed) {
+            entriesCache = entriesCache.sortedByDescending { it.addedAt }
+            vaultKey?.let { saveMeta(context, it) }
+            entriesVersion.intValue++
+        }
+    }
+
     // ---- 元数据（加密） ----
 
     private fun loadMeta(context: Context, key: ByteArray) {
         val file = metaFile(context)
         if (!file.exists() || file.length() == 0L) {
+            // 清单没了但加密文件可能还在：先空着，recover 会把孤儿找回
             entriesCache = emptyList()
             shaCache = emptyMap()
             return
         }
-        val plain = VaultCrypto.decryptBytes(key, file.readBytes())
-        val (entries, sha) = VaultCrypto.entriesFromJson(String(plain, Charsets.UTF_8))
-        entriesCache = entries.sortedByDescending { it.addedAt }
-        shaCache = sha
+        val parsed = runCatching {
+            val plain = VaultCrypto.decryptBytes(key, file.readBytes())
+            VaultCrypto.entriesFromJson(String(plain, Charsets.UTF_8))
+        }.recoverCatching {
+            // 主清单坏了用上一份备份，别让全部条目消失
+            val bak = File(vaultDir(context), "meta.enc.bak")
+            val plain = VaultCrypto.decryptBytes(key, bak.readBytes())
+            VaultCrypto.entriesFromJson(String(plain, Charsets.UTF_8))
+        }.getOrThrow()
+        entriesCache = parsed.first.sortedByDescending { it.addedAt }
+        shaCache = parsed.second
     }
 
     private fun saveMeta(context: Context, key: ByteArray) {
-        val json = VaultCrypto.entriesToJson(entriesCache, shaCache)
-        atomicWrite(metaFile(context), VaultCrypto.encryptBytes(key, json.toByteArray(Charsets.UTF_8)))
-        entriesVersion.intValue++
+        synchronized(metaLock) {
+            val json = VaultCrypto.entriesToJson(entriesCache, shaCache)
+            val target = metaFile(context)
+            if (target.exists() && target.length() > 0) {
+                runCatching {
+                    target.copyTo(File(vaultDir(context), "meta.enc.bak"), overwrite = true)
+                }
+            }
+            atomicWrite(target, VaultCrypto.encryptBytes(key, json.toByteArray(Charsets.UTF_8)))
+            entriesVersion.intValue++
+        }
     }
 
     // ---- 中断恢复 ----
@@ -845,6 +1040,10 @@ object Vault {
      */
     private fun recover(context: Context) {
         runCatching {
+            // 先补非对称钥匙对（老保险箱迁移），再合并锁着移入的条目，
+            // 免得它们被当孤儿找回成「找回的文件」
+            vaultKey?.let { ensureRsaKeyPair(context, it) }
+            mergeLockedEntries(context)
             val journal = readJournal(context)
             val blobIds = blobsDir(context).listFiles()
                 ?.map { it.name.removeSuffix(".enc") }?.toSet() ?: emptySet()
@@ -854,12 +1053,18 @@ object Vault {
                 journal, entriesCache.map { it.id }.toSet(), blobIds, tempNames, pendingNames,
             )
             val keep = mutableListOf<VaultJournalEntry>()
+            val recovered = mutableListOf<VaultEntry>()
             for (action in actions) {
                 when (action.type) {
                     VaultRecoveryActionType.DELETE_TEMP ->
                         File(tmpDir(context), action.tempName).delete()
-                    VaultRecoveryActionType.DELETE_BLOB ->
-                        blobFile(context, action.entryId).delete()
+                    VaultRecoveryActionType.REBUILD_ORPHAN -> {
+                        val key = vaultKey
+                        if (key != null && entriesCache.none { it.id == action.entryId }) {
+                            rebuildOrphanEntry(context, action.entryId, key)
+                                ?.let { recovered += it }
+                        }
+                    }
                     VaultRecoveryActionType.KEEP_PENDING_IMPORT ->
                         journal.firstOrNull { it.entryId == action.entryId }?.let { keep += it }
                     VaultRecoveryActionType.KEEP_PENDING_DELETE -> {
@@ -875,9 +1080,51 @@ object Vault {
                     VaultRecoveryActionType.DROP_JOURNAL -> Unit
                 }
             }
+            if (recovered.isNotEmpty()) {
+                entriesCache = (recovered + entriesCache)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.addedAt }
+                vaultKey?.let { saveMeta(context, it) }
+            }
             writeJournal(context, keep)
         }
     }
+
+    /**
+     * 孤儿加密文件找回：读文件头拿到明文大小，验第一块和最后一块能解开，
+     * 就重建一条记录（名字已随清单丢失，只能叫「找回的文件」）。
+     * 验不过也不删文件，留着等以后处理。
+     */
+    private fun rebuildOrphanEntry(context: Context, id: String, key: ByteArray): VaultEntry? =
+        runCatching {
+            val blob = blobFile(context, id)
+            if (!blob.exists()) return null
+            RandomAccessFile(blob, "r").use { raf ->
+                val header = ByteArray(VaultCrypto.HEADER_BYTES)
+                raf.readFully(header)
+                val (baseIv, plainSize) = VaultCrypto.parseHeader(header)
+                if (plainSize <= 0) return null
+                val chunks = VaultCrypto.chunkCount(plainSize)
+                for (index in listOf(0L, chunks - 1).distinct()) {
+                    val frameLen = VaultCrypto.chunkPlainLength(plainSize, index) +
+                        VaultCrypto.TAG_BYTES
+                    val frame = ByteArray(frameLen)
+                    raf.seek(VaultCrypto.frameOffset(index))
+                    raf.readFully(frame)
+                    VaultCrypto.decryptChunk(
+                        frame, key, baseIv, index, id.toByteArray(Charsets.UTF_8),
+                    )
+                }
+                VaultEntry(
+                    id = id,
+                    name = "找回的文件 ${id.take(8)}",
+                    kind = VaultKind.FILE,
+                    sizeBytes = plainSize,
+                    addedAt = blob.lastModified().takeIf { it > 0 }
+                        ?: System.currentTimeMillis(),
+                )
+            }
+        }.getOrNull()
 
     // ---- 对外：状态与解锁 ----
 
@@ -906,6 +1153,14 @@ object Vault {
         if (isSetup(ctx)) {
             return@withContext Result.failure(IllegalStateException("隐私空间已经设置过了"))
         }
+        if (metaFile(ctx).exists() ||
+            (blobsDir(ctx).listFiles()?.isNotEmpty() == true)
+        ) {
+            // 配置丢了但加密文件还在：重新设置会换钥匙，旧文件永远解不开，拒绝
+            return@withContext Result.failure(
+                IllegalStateException("隐私空间数据还在但配置丢失，不能重新设置，请先别清数据"),
+            )
+        }
         runCatching {
             mutex.withLock {
                 val key = VaultCrypto.randomBytes(32)
@@ -923,6 +1178,8 @@ object Vault {
                 entriesVersion.intValue++
                 recover(ctx)
             }
+            // 没设置时下载直达的待存入文件，设置完就自动存进来
+            processPendingImportsAsync(ctx)
             Unit
         }
     }
@@ -979,6 +1236,7 @@ object Vault {
                 }
                 Unit
             }.onFailure { key.fill(0) }
+                .also { if (it.isSuccess) processPendingImportsAsync(ctx) }
         }
 
     /** 改密码：验证旧密码后换个包法，文件本身不用重新加密。 */
@@ -1042,23 +1300,54 @@ object Vault {
      * 播放结束再销毁；没人来播，15 秒后自动销毁。
      */
     fun lock() {
+        cancelBiometricPrompt()
         _unlocked.value = false
-        entriesCache = emptyList()
-        shaCache = emptyMap()
+        // 注意：这里不能清 entriesCache。移入进行中被锁定时，saveMeta 靠它
+        // 写清单，清掉会把清单覆盖成只剩新文件、旧条目全丢（随后被当孤儿）。
+        // entries() 已按 _unlocked 把关，界面看不到；钥匙销毁时再清。
         entriesVersion.intValue++
+        coverCache.evictAll()
         pendingKeyWipe = true
         val token = ++lockGraceToken
         Thread {
             Thread.sleep(15_000)
             synchronized(this) {
-                if (token == lockGraceToken && openDataSources == 0 && !_unlocked.value) {
-                    vaultKey?.fill(0)
-                    vaultKey = null
-                    pendingKeyWipe = false
+                if (token == lockGraceToken && openDataSources == 0 &&
+                    playbackSessions == 0 && !_unlocked.value
+                ) {
+                    wipeKeyLocked()
                 }
             }
         }.apply { isDaemon = true }.start()
         appContext?.let { clearTempFiles(it) }
+    }
+
+    /** 调用方须持有 synchronized(this)。 */
+    private fun wipeKeyLocked() {
+        vaultKey?.fill(0)
+        vaultKey = null
+        pendingKeyWipe = false
+        entriesCache = emptyList()
+        shaCache = emptyMap()
+    }
+
+    internal fun isPlaybackActive(): Boolean = playbackSessions > 0
+
+    /** 开始播隐私空间视频前调用（离开隐私空间页触发的 lock 不会销毁钥匙）。 */
+    internal fun beginPlaybackSession() {
+        synchronized(this) { playbackSessions++ }
+    }
+
+    /** 播放页退出时调用；已锁定且没数据源开着才真正销毁钥匙。 */
+    internal fun endPlaybackSession() {
+        synchronized(this) {
+            playbackSessions = (playbackSessions - 1).coerceAtLeast(0)
+            if (playbackSessions == 0 && openDataSources == 0 &&
+                pendingKeyWipe && !_unlocked.value
+            ) {
+                wipeKeyLocked()
+            }
+        }
     }
 
     internal fun onDataSourceOpened() {
@@ -1068,10 +1357,9 @@ object Vault {
     internal fun onDataSourceClosed() {
         synchronized(this) {
             openDataSources = (openDataSources - 1).coerceAtLeast(0)
-            if (openDataSources == 0 && pendingKeyWipe) {
-                vaultKey?.fill(0)
-                vaultKey = null
-                pendingKeyWipe = false
+            // 播放会话中数据源关开是常事（探测/拖进度/切解码），不能销毁钥匙
+            if (openDataSources == 0 && playbackSessions == 0 && pendingKeyWipe) {
+                wipeKeyLocked()
             }
         }
     }
@@ -1082,6 +1370,100 @@ object Vault {
 
     fun entries(): List<VaultEntry> =
         if (_unlocked.value) entriesCache else emptyList()
+
+    /** 播放器续播用：只返回位置/时长，不暴露标题。播放会话中即使界面已离开也能读。 */
+    fun progressForEntry(entryId: String): Pair<Long, Long>? {
+        if (!_unlocked.value && playbackSessions == 0) return null
+        val entry = entriesCache.firstOrNull { it.id == entryId } ?: return null
+        if (entry.progressPositionMs <= 0) return null
+        val duration = if (entry.progressDurationMs > 0) {
+            entry.progressDurationMs
+        } else {
+            entry.durationMs
+        }
+        return entry.progressPositionMs to duration
+    }
+
+    /**
+     * 保存隐私空间观看进度到加密清单。播放中先更新内存、最多每 10 秒落盘一次；
+     * 退出/切后台/播完时 forcePersist=true 立刻落盘。看完或刚开始就清掉进度。
+     */
+    fun updatePlaybackProgress(
+        context: Context,
+        entryId: String,
+        positionMs: Long,
+        durationMs: Long,
+        forcePersist: Boolean = false,
+    ): Boolean = synchronized(this) {
+        val ctx = remember(context)
+        val key = vaultKey ?: return@synchronized false
+        if (!_unlocked.value && playbackSessions == 0) return@synchronized false
+        val index = entriesCache.indexOfFirst { it.id == entryId }
+        if (index < 0) return@synchronized false
+        val old = entriesCache[index]
+        val total = if (durationMs > 0) durationMs else old.durationMs
+        val clear = positionMs <= 1_000 || isFinished(positionMs, total)
+        val now = System.currentTimeMillis()
+        val updated = old.copy(
+            durationMs = if (total > 0) total else old.durationMs,
+            progressPositionMs = if (clear) 0 else positionMs,
+            progressDurationMs = if (clear) 0 else total,
+            progressUpdatedAt = if (clear) 0 else now,
+        )
+        if (updated.progressPositionMs == old.progressPositionMs &&
+            updated.progressDurationMs == old.progressDurationMs &&
+            updated.durationMs == old.durationMs
+        ) {
+            return@synchronized true
+        }
+        entriesCache = entriesCache.toMutableList().also { it[index] = updated }
+        val lastPersist = lastProgressPersistAt[entryId] ?: 0L
+        if (forcePersist || clear || now - lastPersist >= 10_000) {
+            saveMeta(ctx, key)
+            lastProgressPersistAt[entryId] = now
+        } else {
+            entriesVersion.intValue++
+        }
+        true
+    }
+
+    /**
+     * 把旧版本存在普通播放记录里的隐私进度迁进加密清单。
+     * 调用方确认成功后会删掉普通记录里的明文标题。
+     */
+    fun importLegacyProgress(context: Context, records: List<ProgressRecord>): Boolean =
+        synchronized(this) {
+            val ctx = remember(context)
+            val key = vaultKey ?: return@synchronized false
+            if (!_unlocked.value) return@synchronized false
+            var changed = false
+            val next = entriesCache.toMutableList()
+            for (record in records) {
+                val entryId = record.item.id.removePrefix("vault:")
+                val index = next.indexOfFirst { it.id == entryId }
+                if (index < 0) continue
+                val old = next[index]
+                val total = if (record.durationMs > 0) record.durationMs else old.durationMs
+                if (record.positionMs <= 1_000 || isFinished(record.positionMs, total)) continue
+                if (old.progressUpdatedAt >= record.lastPlayedAt &&
+                    old.progressPositionMs > 0
+                ) {
+                    continue
+                }
+                next[index] = old.copy(
+                    durationMs = if (total > 0) total else old.durationMs,
+                    progressPositionMs = record.positionMs,
+                    progressDurationMs = total,
+                    progressUpdatedAt = record.lastPlayedAt,
+                )
+                changed = true
+            }
+            if (changed) {
+                entriesCache = next
+                saveMeta(ctx, key)
+            }
+            true
+        }
 
     // ---- 指纹/面容解锁（系统钥匙串包同一把保险箱钥匙） ----
 
@@ -1146,6 +1528,7 @@ object Vault {
             _unlocked.value = true
             entriesVersion.intValue++
             recover(ctx)
+            processPendingImportsAsync(ctx)
             true
         }.getOrElse {
             key.fill(0)
@@ -1190,6 +1573,7 @@ object Vault {
             val bioKey = generator.generateKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, bioKey)
+            val promptRef = arrayOfNulls<BiometricPrompt>(1)
             val prompt = BiometricPrompt(
                 activity,
                 ContextCompat.getMainExecutor(activity),
@@ -1197,6 +1581,7 @@ object Vault {
                     override fun onAuthenticationSucceeded(
                         result: BiometricPrompt.AuthenticationResult,
                     ) {
+                        promptRef[0]?.let { unregisterBiometricPrompt(it) }
                         val ok = runCatching {
                             val authorized = result.cryptoObject?.cipher ?: cipher
                             val wrapped = authorized.doFinal(key)
@@ -1212,6 +1597,7 @@ object Vault {
                     }
 
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        promptRef[0]?.let { unregisterBiometricPrompt(it) }
                         key.fill(0)
                         enrollDoneCallback?.invoke(false)
                     }
@@ -1223,9 +1609,12 @@ object Vault {
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setNegativeButtonText("取消")
                 .build()
+            promptRef[0] = prompt
+            registerBiometricPrompt(prompt)
             prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
             true
         } catch (e: Exception) {
+            cancelBiometricPrompt()
             key.fill(0)
             false
         }
@@ -1260,23 +1649,49 @@ object Vault {
      * 删原文件需要用户在系统弹窗里同意时返回 NeedDeleteConsent，
      * 界面拿到结果后必须调用 confirmDeleteOriginal（拒绝会回滚加密副本）。
      */
+    /**
+     * 存入：已解锁走原路径；锁着也能存——用公钥包每文件随机密钥真加密，
+     * 全程不弹指纹、不输密码，解锁后自动合并进清单就能看。
+     * 还没设置过隐私空间（没有公钥）时才需要先设置。
+     */
     suspend fun importItem(
         context: Context, item: VaultImportItem, deleteOriginal: Boolean = true,
     ): VaultImportResult = withContext(Dispatchers.IO) {
         val ctx = remember(context)
-        val key = keyCopy()
-            ?: return@withContext VaultImportResult.Failure("请先解锁隐私空间")
-        try {
-            mutex.withLock {
-                importItemLocked(ctx, item, deleteOriginal, key)
+        val unlockedKey = keyCopy()
+        if (unlockedKey != null) {
+            try {
+                return@withContext mutex.withLock {
+                    importItemLocked(ctx, item, deleteOriginal, unlockedKey)
+                }
+            } finally {
+                unlockedKey.fill(0)
             }
+        }
+        val publicKey = readConfig(ctx)?.rsaPublicKey
+            ?: return@withContext VaultImportResult.Failure(
+                if (isSetup(ctx)) "先解锁一次隐私空间开通免密移入，之后锁着也能移"
+                else "请先设置隐私空间密码",
+            )
+        val fileKey = VaultCrypto.randomBytes(32)
+        try {
+            val wrapped = VaultCrypto.rsaWrapFileKey(publicKey, fileKey)
+            mutex.withLock {
+                importItemLocked(
+                    ctx, item, deleteOriginal, fileKey,
+                    wrappedFileKey = b64(wrapped), lockedMode = true,
+                )
+            }
+        } catch (e: Exception) {
+            VaultImportResult.Failure("存入失败：${e.message ?: "未知原因"}，原文件没有动")
         } finally {
-            key.fill(0)
+            fileKey.fill(0)
         }
     }
 
     private fun importItemLocked(
         context: Context, item: VaultImportItem, deleteOriginal: Boolean, key: ByteArray,
+        wrappedFileKey: String = "", lockedMode: Boolean = false,
     ): VaultImportResult {
         val sourceFile = sourceFileOf(item)
         val uri = runCatching { Uri.parse(item.uriString) }.getOrNull()
@@ -1304,14 +1719,19 @@ object Vault {
         val id = UUID.randomUUID().toString()
         val tempName = "$id.part"
         val tempFile = File(tmpDir(context), tempName)
-        journalUpsert(
-            context,
-            VaultJournalEntry(
-                op = "import", entryId = id, tempName = tempName,
-                phase = "encrypting", originalUri = item.uriString,
-            ),
-        )
+        // 存入前的清单快照：清单没落盘就失败时按它回滚；存入途中被锁定并
+        // 销毁钥匙会清空内存清单，落盘时靠快照把旧条目补回来，不丢清单
+        val baseEntries = entriesCache
+        val baseSha = shaCache
+        var metaSaved = false
         return try {
+            journalUpsert(
+                context,
+                VaultJournalEntry(
+                    op = "import", entryId = id, tempName = tempName,
+                    phase = "encrypting", originalUri = item.uriString,
+                ),
+            )
             val input: InputStream = when {
                 sourceFile != null && sourceFile.exists() -> FileInputStream(sourceFile)
                 uri != null -> context.contentResolver.openInputStream(uri)
@@ -1353,10 +1773,32 @@ object Vault {
                 mimeType = item.mimeType,
                 originalPath = item.originalPath.ifBlank { sourceFile?.absolutePath ?: "" },
                 addedAt = System.currentTimeMillis(),
+                wrappedFileKey = wrappedFileKey,
             )
-            entriesCache = listOf(entry) + entriesCache
-            shaCache = shaCache + (id to plainSha)
-            saveMeta(context, key)
+            // 顺序不能乱：加密校验已通过 -> 清单落盘 -> 最后才删原文件。
+            // 清单落盘前任何失败都回滚加密副本，原文件原样不动（见 catch）。
+            if (lockedMode) {
+                // 锁着：清单是加密的写不了，条目记录先放侧边文件，
+                // 解锁时合并进清单。记录落盘后才删原文件，顺序不变。
+                val record = JsonMini.write(
+                    linkedMapOf<String, Any?>(
+                        "entry" to VaultCrypto.entriesToJson(
+                            listOf(entry), mapOf(id to plainSha),
+                        ),
+                    ),
+                )
+                atomicWrite(
+                    File(lockedEntriesDir(context), "$id.json"),
+                    record.toByteArray(Charsets.UTF_8),
+                )
+            } else {
+                entriesCache = listOf(entry) +
+                    entriesCache.filter { it.id != id }
+                        .ifEmpty { baseEntries.filter { it.id != id } }
+                shaCache = baseSha + shaCache + (id to plainSha)
+                saveMeta(context, key)
+            }
+            metaSaved = true
 
             if (!deleteOriginal) {
                 journalRemove(context, id, "import")
@@ -1383,12 +1825,25 @@ object Vault {
             }
         } catch (e: Exception) {
             tempFile.delete()
-            // 清单里已经记了的不能回滚（文件在保险箱里是安全的），只清 journal
-            if (entriesCache.none { it.id == id }) {
+            if (!metaSaved) {
+                // 清单/记录还没落盘：回滚加密副本，原文件没有动过
+                if (!lockedMode) {
+                    entriesCache = baseEntries
+                    shaCache = baseSha
+                    entriesVersion.intValue++
+                }
                 blobFile(context, id).delete()
-                journalRemove(context, id, "import")
+                File(lockedEntriesDir(context), "$id.json").delete()
+                runCatching { journalRemove(context, id, "import") }
+                VaultImportResult.Failure("存入失败：${e.message ?: "未知原因"}，原文件没有动")
+            } else {
+                // 清单已落盘、文件已在隐私空间里，只是删原文件环节出问题：
+                // 绝不能回滚加密副本，如实告诉用户原位置还有一份
+                VaultImportResult.Failure(
+                    "文件已经存入隐私空间，但原位置的那份没删掉（${e.message ?: "未知原因"}）。" +
+                        "请手动删掉原文件，免得外面还能看到",
+                )
             }
-            VaultImportResult.Failure("存入失败：${e.message ?: "未知原因"}，原文件没有动")
         }
     }
 
@@ -1462,6 +1917,21 @@ object Vault {
         return deleteOriginal(context, item) is DeleteOriginalOutcome.Deleted
     }
 
+    /** journal 里记的原文件还在不在（查不到就当还在，走正常回滚）。 */
+    private fun originalStillExists(context: Context, entryId: String): Boolean {
+        val uriString = readJournal(context)
+            .firstOrNull { it.entryId == entryId && it.op == "import" }
+            ?.originalUri ?: return true
+        val item = VaultImportItem(uriString = uriString, name = "", kind = VaultKind.FILE)
+        sourceFileOf(item)?.let { return it.exists() }
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return true
+        if (uri.scheme != "content") return true
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                ?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(true)
+    }
+
     /**
      * 系统删除同意弹窗的结果。granted=false（用户拒绝）就回滚：
      * 删掉加密副本和清单记录，原文件原样保留，等于没存入过。
@@ -1470,12 +1940,33 @@ object Vault {
         context: Context, entryId: String, granted: Boolean,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val ctx = remember(context)
+        // 锁着移入的条目：记录在侧边文件里，回滚不用钥匙
+        val sidecar = File(lockedEntriesDir(ctx), "$entryId.json")
+        if (sidecar.exists() && entriesCache.none { it.id == entryId }) {
+            return@withContext runCatching {
+                mutex.withLock {
+                    if (!granted && originalStillExists(ctx, entryId)) {
+                        blobFile(ctx, entryId).delete()
+                        sidecar.delete()
+                    }
+                    journalRemove(ctx, entryId, "import")
+                }
+                Result.success(Unit)
+            }.getOrElse {
+                Result.failure(IllegalStateException("处理失败：${it.message ?: "未知原因"}"))
+            }
+        }
         val key = keyCopy()
             ?: return@withContext Result.failure(IllegalStateException("隐私空间已锁定"))
         try {
             mutex.withLock {
                 if (granted) {
                     // 用户同意后系统已经把原文件删了，这里只清记录
+                    journalRemove(ctx, entryId, "import")
+                    Result.success(Unit)
+                } else if (!originalStillExists(ctx, entryId)) {
+                    // 结果说没同意、但原文件其实已经被系统删了（结果竞态）：
+                    // 加密副本是唯一一份，绝不能回滚，保留条目只清记录
                     journalRemove(ctx, entryId, "import")
                     Result.success(Unit)
                 } else {
@@ -1519,13 +2010,22 @@ object Vault {
                     }
                     // 先解密到私有临时文件并校验，确认完好再往外放
                     val plainTmp = File(plainTmpDir(ctx), "export-$entryId.tmp")
+                    val entryKey = entryKeyCopy(ctx, entry)
+                        ?: return@withLock Result.failure(
+                            IllegalStateException("解不开这个文件的钥匙，没有移出"),
+                        )
                     try {
-                        val sha = FileInputStream(blob).use { input ->
-                            FileOutputStream(plainTmp).use { out ->
-                                VaultCrypto.decryptStream(
-                                    input, out, key, entryId.toByteArray(Charsets.UTF_8),
-                                )
+                        val sha = try {
+                            FileInputStream(blob).use { input ->
+                                FileOutputStream(plainTmp).use { out ->
+                                    VaultCrypto.decryptStream(
+                                        input, out, entryKey,
+                                        entryId.toByteArray(Charsets.UTF_8),
+                                    )
+                                }
                             }
+                        } finally {
+                            entryKey.fill(0)
                         }
                         val expected = shaCache[entryId]
                         if (expected != null && expected != sha) {
@@ -1699,10 +2199,29 @@ object Vault {
         }.getOrDefault(false)
     }
 
+    /**
+     * 解锁成功后在后台处理下载直达的待存入文件：不管这次解锁是进隐私空间、
+     * 还是移入弹窗里解的，都不用再进一次隐私空间才存。已解锁直接存、
+     * 锁着待存的逻辑不变（见 DownloadEngine.saveFinished）。
+     */
+    private fun processPendingImportsAsync(context: Context) {
+        // 绝不能让它把「解锁成功」变成失败：出问题就留着待存入，下次解锁再试
+        runCatching {
+            val ctx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { processPendingImports(ctx) }
+            }
+        }
+    }
+
     /** 解锁后把待存入的下载文件逐个加密存入，返回成功个数。 */
     suspend fun processPendingImports(context: Context): Int = withContext(Dispatchers.IO) {
         val ctx = remember(context)
         if (!_unlocked.value) return@withContext 0
+        // 解锁触发与进隐私空间页触发可能同时跑：只让一份处理，另一份直接返回，
+        // 免得同一个待存入文件被存两遍
+        if (!pendingImportMutex.tryLock()) return@withContext 0
+        try {
         val pendings = readJournal(ctx).filter { it.op == "pending" }
         var done = 0
         for (pending in pendings) {
@@ -1733,6 +2252,9 @@ object Vault {
             // 失败就留着，下次解锁再试，文件不会丢
         }
         done
+        } finally {
+            pendingImportMutex.unlock()
+        }
     }
 
     // ---- 播放与临时解密 ----
@@ -1752,10 +2274,17 @@ object Vault {
     }
 
     internal fun openBlob(context: Context, entryId: String): Pair<File, ByteArray>? {
-        val key = vaultKey ?: return null
-        if (!_unlocked.value && !pendingKeyWipe) return null
+        if (vaultKey == null) return null
+        if (!_unlocked.value && playbackSessions == 0 && !pendingKeyWipe) return null
         val blob = blobFile(context, entryId)
         if (!blob.exists()) return null
+        val entry = entriesCache.firstOrNull { it.id == entryId }
+        // 给副本：数据源关掉时销毁自己的副本，不影响保险箱钥匙本身
+        val key = if (entry != null) {
+            entryKeyCopy(context, entry) ?: return null
+        } else {
+            vaultKey?.copyOf() ?: return null
+        }
         return blob to key
     }
 
@@ -1767,7 +2296,7 @@ object Vault {
     suspend fun decryptToTempFile(context: Context, entry: VaultEntry): File? =
         withContext(Dispatchers.IO) {
             val ctx = remember(context)
-            val key = keyCopy() ?: return@withContext null
+            val key = entryKeyCopy(ctx, entry) ?: return@withContext null
             try {
                 val blob = blobFile(ctx, entry.id)
                 if (!blob.exists()) return@withContext null
@@ -1801,6 +2330,133 @@ object Vault {
 
     internal fun thumbFile(context: Context, entryId: String): File =
         File(thumbsDir(context), "$entryId.jpg")
+
+    /**
+     * 解锁后生成真封面：视频随机解密取一帧（大文件也不整份解密），
+     * 图片解密到内存降采样。只进内存缓存，上锁清除，明文不落盘。
+     */
+    suspend fun coverBitmap(context: Context, entry: VaultEntry): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val ctx = remember(context)
+            if (!_unlocked.value) return@withContext null
+            coverCache.get(entry.id)?.let { return@withContext it }
+            val key = entryKeyCopy(ctx, entry) ?: return@withContext null
+            try {
+                val blob = blobFile(ctx, entry.id)
+                if (!blob.exists()) return@withContext null
+                val bitmap = runCatching {
+                    when (entry.kind) {
+                        VaultKind.VIDEO -> {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(
+                                    VaultMediaDataSource(blob, key, entry.id),
+                                )
+                                extractNonBlackFrame(retriever, entry.durationMs)
+                                    ?.let { scaleCoverDown(it, 384) }
+                            } finally {
+                                retriever.release()
+                            }
+                        }
+                        VaultKind.IMAGE -> {
+                            if (entry.sizeBytes > 32L * 1024 * 1024) {
+                                null
+                            } else {
+                                val out = java.io.ByteArrayOutputStream()
+                                FileInputStream(blob).use { input ->
+                                    VaultCrypto.decryptStream(
+                                        input, out, key,
+                                        entry.id.toByteArray(Charsets.UTF_8),
+                                    )
+                                }
+                                val bytes = out.toByteArray()
+                                val bounds = BitmapFactory.Options().apply {
+                                    inJustDecodeBounds = true
+                                }
+                                BitmapFactory.decodeByteArray(
+                                    bytes, 0, bytes.size, bounds,
+                                )
+                                var sample = 1
+                                while (bounds.outWidth / (sample * 2) >= 320 &&
+                                    bounds.outHeight / (sample * 2) >= 320
+                                ) {
+                                    sample *= 2
+                                }
+                                BitmapFactory.decodeByteArray(
+                                    bytes, 0, bytes.size,
+                                    BitmapFactory.Options().apply {
+                                        inSampleSize = sample
+                                    },
+                                )
+                            }
+                        }
+                        else -> null
+                    }
+                }.getOrNull()
+                if (bitmap != null && _unlocked.value) {
+                    coverCache.put(entry.id, bitmap)
+                }
+                bitmap
+            } finally {
+                key.fill(0)
+            }
+        }
+}
+
+/** 给取帧用的随机解密数据源：按块解密，明文只在内存里。 */
+private class VaultMediaDataSource(
+    blob: File,
+    private val key: ByteArray,
+    entryId: String,
+) : MediaDataSource() {
+    private val raf = RandomAccessFile(blob, "r")
+    private val aad = entryId.toByteArray(Charsets.UTF_8)
+    private val baseIv: ByteArray
+    private val plainSize: Long
+    private var cachedIndex = -1L
+    private var cachedChunk: ByteArray = ByteArray(0)
+
+    init {
+        val header = ByteArray(VaultCrypto.HEADER_BYTES)
+        raf.readFully(header)
+        val parsed = VaultCrypto.parseHeader(header)
+        baseIv = parsed.first
+        plainSize = parsed.second
+    }
+
+    @Synchronized
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (position >= plainSize) return -1
+        var done = 0
+        while (done < size && position + done < plainSize) {
+            val pos = position + done
+            val index = pos / VaultCrypto.CHUNK_BYTES
+            if (index != cachedIndex) {
+                val frameLen = VaultCrypto.chunkPlainLength(plainSize, index) +
+                    VaultCrypto.TAG_BYTES
+                val frame = ByteArray(frameLen)
+                raf.seek(VaultCrypto.frameOffset(index))
+                raf.readFully(frame)
+                cachedChunk = VaultCrypto.decryptChunk(frame, key, baseIv, index, aad)
+                cachedIndex = index
+            }
+            val inChunk = (pos % VaultCrypto.CHUNK_BYTES).toInt()
+            val count = minOf(
+                size - done, cachedChunk.size - inChunk,
+                (plainSize - pos).toInt(),
+            )
+            System.arraycopy(cachedChunk, inChunk, buffer, offset + done, count)
+            done += count
+        }
+        return done
+    }
+
+    override fun getSize(): Long = plainSize
+
+    override fun close() {
+        runCatching { raf.close() }
+        key.fill(0)
+    }
 }
 
 /** 把 vault:// 和普通地址分流的数据源。 */
@@ -1913,6 +2569,7 @@ private class VaultDataSource(private val context: Context) : DataSource {
         runCatching { file?.close() }
         file = null
         chunkPlain = ByteArray(0)
+        key?.fill(0)
         key = null
         if (counted) {
             counted = false
@@ -1944,6 +2601,8 @@ private fun demoVaultEntries(): List<VaultEntry> = listOf(
         id = "demo-v1", name = "海边旅行记录_2026年跨年.mp4", kind = VaultKind.VIDEO,
         sizeBytes = 1_258_291_200, durationMs = 2_430_000, width = 3840, height = 2160,
         mimeType = "video/mp4", addedAt = 1_767_000_000_000,
+        progressPositionMs = 754_000, progressDurationMs = 2_430_000,
+        progressUpdatedAt = 1_767_000_000_000,
     ),
     VaultEntry(
         id = "demo-v2", name = "生日聚会全程录像（大家都在）.mp4", kind = VaultKind.VIDEO,
@@ -2142,10 +2801,97 @@ private fun VaultBiometricOfferContent(
     }
 }
 
-/** 锁定页：输密码或指纹解锁，输错太多次显示等待。 */
+/**
+ * 弹指纹解锁框（锁定页、移入弹窗共用）。只能由用户主动进入隐私空间、
+ * 点解锁按钮，或主动移入时调用；离开页面/上锁会通过 Vault 统一取消。
+ * onError(null) = 用户取消或点了「用密码」，界面改显示密码输入即可；
+ * onError(文案) = 真失败，显示文案并改用密码。返回 true 表示框已弹出。
+ */
+private fun launchVaultBiometricUnlock(
+    context: Context,
+    onExpectExternalUi: (Boolean) -> Unit,
+    onSuccess: () -> Unit,
+    onError: (String?) -> Unit,
+): Boolean {
+    val activity = context as? FragmentActivity ?: run {
+        onError("现在没法用指纹解锁，请输密码")
+        return false
+    }
+    val cipher = Vault.biometricCipher(context) ?: run {
+        onError("指纹解锁已失效（可能新录了指纹），请先输密码，进去后重新开启")
+        return false
+    }
+    onExpectExternalUi(true)
+    var finished = false
+    val promptRef = arrayOfNulls<BiometricPrompt>(1)
+    fun finish(block: () -> Unit) {
+        if (finished) return
+        finished = true
+        promptRef[0]?.let { Vault.unregisterBiometricPrompt(it) }
+        onExpectExternalUi(false)
+        block()
+    }
+    val prompt = BiometricPrompt(
+        activity,
+        ContextCompat.getMainExecutor(activity),
+        object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(
+                result: BiometricPrompt.AuthenticationResult,
+            ) {
+                finish {
+                    val authorized = result.cryptoObject?.cipher
+                    if (authorized != null && Vault.completeBiometricUnlock(authorized)) {
+                        onSuccess()
+                    } else {
+                        onError("指纹解锁失败，请输密码")
+                    }
+                }
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                finish {
+                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        onError(null)
+                    } else {
+                        onError("指纹解锁失败，请输密码")
+                    }
+                }
+            }
+            // 指纹没认出来（onAuthenticationFailed）系统框还开着，不处理
+        },
+    )
+    val info = BiometricPrompt.PromptInfo.Builder()
+        .setTitle("打开隐私空间")
+        .setSubtitle("验证指纹")
+        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        .setNegativeButtonText("用密码")
+        .build()
+    promptRef[0] = prompt
+    Vault.registerBiometricPrompt(prompt)
+    return runCatching {
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        true
+    }.getOrElse {
+        finish { onError("现在没法用指纹解锁，请输密码") }
+        false
+    }
+}
+
+/**
+ * 锁定页：只有用户主动点「隐私空间」分类（autoUnlockRequest 变化）或点解锁按钮
+ * 才弹指纹。离开动画中的旧页面 active=false，绝不新弹，并取消正在弹的框；
+ * 手动上锁/切后台上锁本身也不弹。
+ */
 @Composable
 private fun VaultLockedContent(
     demo: Boolean,
+    active: Boolean = true,
+    autoUnlockRequest: Int = 0,
+    handledAutoUnlockRequest: Int = 0,
+    onAutoUnlockHandled: (Int) -> Unit = {},
     onExpectExternalUi: (Boolean) -> Unit,
     onUnlocked: () -> Unit,
 ) {
@@ -2156,6 +2902,10 @@ private fun VaultLockedContent(
     var busy by remember { mutableStateOf(false) }
     var lockoutSec by remember { mutableStateOf(0L) }
     val biometricReady = demo || Vault.biometricAvailable(context)
+    // 已开指纹时密码先藏起来：进页面直接弹指纹，取消/失败/点「用密码」才露出来
+    var showPin by remember { mutableStateOf(demo || !biometricReady) }
+    var biometricShowing by remember { mutableStateOf(false) }
+    val pinVisible = showPin || !biometricReady
 
     LaunchedEffect(Unit) {
         if (!demo) {
@@ -2185,53 +2935,44 @@ private fun VaultLockedContent(
     }
 
     fun tryBiometric() {
-        if (demo) return
-        val activity = context as? FragmentActivity ?: run {
-            error = "现在没法用指纹解锁，请输密码"
-            return
-        }
-        val cipher = Vault.biometricCipher(context) ?: run {
-            error = "指纹解锁已失效（可能新录了指纹），请先输密码，进去后重新开启"
-            return
-        }
-        onExpectExternalUi(true)
-        val prompt = BiometricPrompt(
-            activity,
-            ContextCompat.getMainExecutor(activity),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(
-                    result: BiometricPrompt.AuthenticationResult,
-                ) {
-                    onExpectExternalUi(false)
-                    val authorized = result.cryptoObject?.cipher
-                    if (authorized != null && Vault.completeBiometricUnlock(authorized)) {
-                        onUnlocked()
-                    } else {
-                        error = "指纹解锁失败，请输密码"
-                    }
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onExpectExternalUi(false)
-                    if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
-                        errorCode != BiometricPrompt.ERROR_USER_CANCELED
-                    ) {
-                        error = "指纹解锁失败，请输密码"
-                    }
-                }
+        if (demo || !active || biometricShowing) return
+        biometricShowing = true
+        launchVaultBiometricUnlock(
+            context = context,
+            onExpectExternalUi = onExpectExternalUi,
+            onSuccess = {
+                biometricShowing = false
+                onUnlocked()
+            },
+            onError = { message ->
+                biometricShowing = false
+                // 取消/失败都改输密码，不再自动重弹（想再试点指纹按钮）
+                showPin = true
+                if (message != null) error = message
             },
         )
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("打开隐私空间")
-            .setSubtitle("验证指纹")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("用密码")
-            .build()
-        runCatching { prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher)) }
-            .onFailure {
-                onExpectExternalUi(false)
-                error = "现在没法用指纹解锁，请输密码"
-            }
+    }
+
+    // 主动点隐私空间分类时弹一次；同一个请求处理过就不再弹。
+    // 这样手动上锁、切后台回来、离开动画里重组出锁定页都不会乱弹。
+    LaunchedEffect(active, autoUnlockRequest, biometricReady) {
+        if (!demo && active && autoUnlockRequest > 0 &&
+            autoUnlockRequest != handledAutoUnlockRequest
+        ) {
+            onAutoUnlockHandled(autoUnlockRequest)
+            if (biometricReady) tryBiometric()
+        }
+    }
+
+    // 页面失活（切分类/切标签/返回）或被移出组合时，取消正在弹的指纹框。
+    LaunchedEffect(active) {
+        if (!active) {
+            Vault.cancelBiometricPrompt()
+            biometricShowing = false
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { Vault.cancelBiometricPrompt() }
     }
 
     Column(
@@ -2241,92 +2982,93 @@ private fun VaultLockedContent(
             .padding(24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        VaultHeader("隐私空间已锁定", "输入密码，或用指纹打开。")
+        VaultHeader(
+            "隐私空间已锁定",
+            when {
+                biometricReady && !pinVisible -> "验证指纹打开，或改用密码。"
+                biometricReady -> "输入密码，或用指纹打开。"
+                else -> "输入密码打开。"
+            },
+        )
         Spacer(Modifier.height(24.dp))
-        VaultPinField(pin, { pin = it }, "密码", enabled = !busy && lockoutSec <= 0)
-        if (lockoutSec > 0) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "输错太多次了，请等 $lockoutSec 秒再试",
-                color = MaterialTheme.colorScheme.error,
-            )
-        } else if (error.isNotBlank()) {
-            Spacer(Modifier.height(12.dp))
-            Text(error, color = MaterialTheme.colorScheme.error)
-        }
-        Spacer(Modifier.height(20.dp))
-        Button(
-            onClick = { tryUnlock() },
-            enabled = !busy && lockoutSec <= 0,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp))
+        if (pinVisible) {
+            VaultPinField(pin, { pin = it }, "密码", enabled = !busy && lockoutSec <= 0)
+            if (lockoutSec > 0) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "输错太多次了，请等 $lockoutSec 秒再试",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else if (error.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(error, color = MaterialTheme.colorScheme.error)
             }
-            Icon(AppIcons.Unlock, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("解锁")
-        }
-        if (biometricReady) {
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = { tryBiometric() }, modifier = Modifier.fillMaxWidth()) {
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = { tryUnlock() },
+                enabled = !busy && lockoutSec <= 0,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Icon(AppIcons.Unlock, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("解锁")
+            }
+            if (biometricReady) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = { tryBiometric() },
+                    enabled = !biometricShowing,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(AppIcons.Shield, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("指纹解锁")
+                }
+            }
+        } else {
+            if (error.isNotBlank()) {
+                Text(error, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(16.dp))
+            }
+            Button(
+                onClick = { tryBiometric() },
+                enabled = !biometricShowing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Icon(AppIcons.Shield, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text("指纹解锁")
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = { showPin = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("用密码解锁")
             }
         }
     }
 }
 
-/** 封面：图片/视频在解锁后生成缩略图（私有目录缓存，锁定时删）；其余用图标。 */
+/** 封面：解锁后内存里生成真封面（上锁清除，明文不落盘）；其余用图标。 */
 @Composable
 private fun VaultCover(entry: VaultEntry, demo: Boolean) {
     val context = LocalContext.current
     var bitmap by remember(entry.id) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(entry.id, demo) {
         if (demo) return@LaunchedEffect
-        if (entry.kind != VaultKind.IMAGE && entry.kind != VaultKind.VIDEO) return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val thumb = Vault.thumbFile(context, entry.id)
-                if (thumb.exists() && thumb.length() > 0) {
-                    BitmapFactory.decodeFile(thumb.absolutePath)
-                } else if (entry.kind == VaultKind.VIDEO && entry.sizeBytes > 200L * 1024 * 1024) {
-                    null // 太大的视频不为封面整份解密，用图标
-                } else {
-                    val temp = Vault.decryptToTempFile(context, entry)
-                    try {
-                        val bmp = if (temp == null) null else when (entry.kind) {
-                            VaultKind.IMAGE -> decodeDownsampled(temp, 320)
-                            else -> {
-                                val retriever = MediaMetadataRetriever()
-                                try {
-                                    retriever.setDataSource(temp.absolutePath)
-                                    retriever.getFrameAtTime(0)
-                                } finally {
-                                    retriever.release()
-                                }
-                            }
-                        }
-                        if (bmp != null) {
-                            runCatching {
-                                thumb.outputStream().use { out ->
-                                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                                }
-                            }
-                        }
-                        bmp
-                    } finally {
-                        temp?.delete()
-                    }
-                }
-            }.getOrNull()
+        if (entry.kind != VaultKind.IMAGE && entry.kind != VaultKind.VIDEO) {
+            return@LaunchedEffect
         }
+        bitmap = Vault.coverBitmap(context, entry)
     }
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
         modifier = Modifier
             .width(72.dp)
             .aspectRatio(4f / 3f),
@@ -2368,13 +3110,20 @@ private fun decodeDownsampled(file: File, maxSize: Int): Bitmap? {
 fun VaultTab(
     store: Store,
     demo: Boolean,
+    active: Boolean = true,
+    autoUnlockRequest: Int = 0,
+    handledAutoUnlockRequest: Int = 0,
+    onAutoUnlockHandled: (Int) -> Unit = {},
     onPlayVideo: (VaultEntry) -> Unit,
     onPlayMusic: (VaultEntry) -> Unit,
     onExpectExternalUi: (Boolean) -> Unit,
 ) {
     if (demo) {
         when (VaultDemoState.state) {
-            "locked" -> VaultLockedContent(demo = true, onExpectExternalUi, onUnlocked = {})
+            "locked" -> VaultLockedContent(
+                demo = true, active = false,
+                onExpectExternalUi = onExpectExternalUi, onUnlocked = {},
+            )
             "setup" -> VaultSetupContent(demo = true, onSetupDone = {})
             else -> VaultListContent(
                 entries = demoVaultEntries(), demo = true,
@@ -2385,9 +3134,10 @@ fun VaultTab(
         return
     }
 
-    // 离开隐私空间就锁定（正在播的视频等播放结束才真正销毁钥匙，见 Vault.lock）
+    // 离开隐私空间就锁定；去播放不算离开，返回列表仍保持解锁，
+    // 只有离开分类、切后台、手动点锁才上锁
     DisposableEffect(Unit) {
-        onDispose { Vault.lock() }
+        onDispose { if (!Vault.isPlaybackActive()) Vault.lock() }
     }
 
     val context = LocalContext.current
@@ -2396,9 +3146,24 @@ fun VaultTab(
     var justSetup by remember { mutableStateOf(false) }
     val isSetup = remember(refresh, unlocked) { Vault.isSetup(context) }
 
-    // 解锁后把下载直达的待存入文件自动存进来
+    // 已解锁/还没设置时，主动进入的自动指纹请求直接作废，
+    // 免得之后手动上锁时拿旧请求又弹一次。
+    LaunchedEffect(active, autoUnlockRequest, unlocked, isSetup) {
+        if (active && autoUnlockRequest > 0 &&
+            autoUnlockRequest != handledAutoUnlockRequest && (unlocked || !isSetup)
+        ) {
+            onAutoUnlockHandled(autoUnlockRequest)
+        }
+    }
+
+    // 解锁后把下载直达的待存入文件自动存进来；旧版普通记录里的隐私进度
+    // 迁进加密清单后删掉明文标题记录。
     LaunchedEffect(unlocked) {
         if (unlocked) {
+            val legacy = store.vaultProgressRecords()
+            if (legacy.isNotEmpty() && Vault.importLegacyProgress(context, legacy)) {
+                store.removeProgressRecords(legacy.map { it.item.id }.toSet())
+            }
             withContext(Dispatchers.IO) { Vault.processPendingImports(context) }
         }
     }
@@ -2411,7 +3176,14 @@ fun VaultTab(
         justSetup && unlocked -> VaultBiometricOfferContent(onExpectExternalUi) {
             justSetup = false
         }
-        !unlocked -> VaultLockedContent(demo = false, onExpectExternalUi) { refresh++ }
+        !unlocked -> VaultLockedContent(
+            demo = false,
+            active = active,
+            autoUnlockRequest = autoUnlockRequest,
+            handledAutoUnlockRequest = handledAutoUnlockRequest,
+            onAutoUnlockHandled = onAutoUnlockHandled,
+            onExpectExternalUi = onExpectExternalUi,
+        ) { refresh++ }
         else -> {
             // entriesVersion 变化（存入/移出/删除）时重读列表
             val version = Vault.entriesVersion.intValue
@@ -2633,7 +3405,61 @@ private fun VaultListContent(
                                 meta,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            val progressDuration = if (entry.progressDurationMs > 0) {
+                                entry.progressDurationMs
+                            } else {
+                                entry.durationMs
+                            }
+                            val showProgress = entry.kind == VaultKind.VIDEO &&
+                                entry.progressPositionMs > 1_000 &&
+                                !isFinished(entry.progressPositionMs, progressDuration)
+                            if (showProgress) {
+                                val fraction = progressFraction(
+                                    entry.progressPositionMs, progressDuration,
+                                )
+                                Spacer(Modifier.height(7.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(
+                                                Color(0xFF9E9E9E).copy(alpha = 0.55f),
+                                            ),
+                                    ) {
+                                        if (fraction > 0f) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(2.dp))
+                                                    .background(
+                                                        MaterialTheme.colorScheme.primary,
+                                                    ),
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (progressDuration > entry.progressPositionMs) {
+                                            "还剩 " + formatDuration(
+                                                progressDuration - entry.progressPositionMs,
+                                            )
+                                        } else {
+                                            "看到 " + formatDuration(
+                                                entry.progressPositionMs,
+                                            )
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                         if (busyId == entry.id) {
                             CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -2865,8 +3691,9 @@ private fun VaultChangePinDialog(onDismiss: () -> Unit, onDone: (String) -> Unit
 }
 
 /**
- * 移入隐私空间：先确认（列出文件、说明后果）-> 没设置先设置/锁着先解锁 ->
- * 逐个存入（删原文件要系统同意时弹系统框，拒绝就回滚那个文件）。
+ * 移入隐私空间：先确认（列出文件、说明后果）-> 没设置先设置；已解锁直接存入，
+ * 不再验密码；锁着只解锁一次（优先指纹，自动弹框）-> 逐个存入（删原文件要
+ * 系统同意时，先说明这是移动、再弹系统框，拒绝就回滚那个文件）。
  * 全部成功才回调 onDone；有失败就留在弹窗里说明原因，不回调。
  */
 @Composable
@@ -2884,6 +3711,11 @@ fun VaultImportDialog(
     var failures by remember { mutableStateOf<List<String>>(emptyList()) }
     var successCount by remember { mutableIntStateOf(0) }
     var consentDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
+    // 系统删除框弹出前的说明（系统框文案改不了，先在这里说清这是移动）
+    var consentExplainName by remember { mutableStateOf<String?>(null) }
+    var consentExplainDeferred by remember {
+        mutableStateOf<CompletableDeferred<Boolean>?>(null)
+    }
 
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
@@ -2894,6 +3726,8 @@ fun VaultImportDialog(
     }
 
     fun startImport() {
+        // 解锁回调只走一次、存入只跑一份，免得重复验证/重复存入
+        if (phase == "importing") return
         phase = "importing"
         failures = emptyList()
         successCount = 0
@@ -2905,19 +3739,37 @@ fun VaultImportDialog(
                 when (val result = Vault.importItem(context, item, deleteOriginal = true)) {
                     is VaultImportResult.Success -> ok++
                     is VaultImportResult.NeedDeleteConsent -> {
-                        progressText = "需要你同意删除原文件：${item.name}"
-                        val deferred = CompletableDeferred<Boolean>()
-                        consentDeferred = deferred
+                        // 加密副本和清单都已落盘，只差删原位置那份。系统删除框
+                        // 只会问「删除？」，先在这里说清这是移动再弹它
+                        progressText = "「${item.name}」已存入隐私空间，接下来删原位置的那份"
+                        val explainDeferred = CompletableDeferred<Boolean>()
+                        consentExplainDeferred = explainDeferred
+                        consentExplainName = item.name
+                        // 说明停留期间切后台不锁空间，免得回来确认删除时钥匙没了、
+                        // 回滚不了；继续时这个标记直接交给系统删除框，取消才清掉
                         onExpectExternalUi(true)
-                        runCatching {
-                            consentLauncher.launch(
-                                IntentSenderRequest.Builder(result.intentSender).build(),
-                            )
-                        }.onFailure {
-                            onExpectExternalUi(false)
-                            deferred.complete(false)
+                        val proceed = explainDeferred.await()
+                        consentExplainName = null
+                        consentExplainDeferred = null
+                        if (!proceed) onExpectExternalUi(false)
+                        val granted = if (!proceed) {
+                            false
+                        } else {
+                            progressText =
+                                "这是移动：请同意删除原位置的那份，隐私空间里的保留"
+                            val deferred = CompletableDeferred<Boolean>()
+                            consentDeferred = deferred
+                            onExpectExternalUi(true)
+                            runCatching {
+                                consentLauncher.launch(
+                                    IntentSenderRequest.Builder(result.intentSender).build(),
+                                )
+                            }.onFailure {
+                                onExpectExternalUi(false)
+                                deferred.complete(false)
+                            }
+                            deferred.await()
                         }
-                        val granted = deferred.await()
                         Vault.confirmDeleteOriginal(context, result.entryId, granted)
                         if (granted) ok++
                         else failed += "「${item.name}」：你取消了删除原文件，这个文件没有存入，原文件还在原处"
@@ -2942,7 +3794,7 @@ fun VaultImportDialog(
     fun proceedAfterConfirm() {
         phase = when {
             !Vault.isSetup(context) -> "setup"
-            !Vault.unlocked.value -> "unlock"
+            // 锁着也能直接移入：公钥加密存入，不弹指纹、不输密码
             else -> {
                 startImport()
                 "importing"
@@ -2955,11 +3807,12 @@ fun VaultImportDialog(
         icon = { Icon(AppIcons.Shield, contentDescription = null) },
         title = {
             Text(
-                when (phase) {
-                    "setup" -> "先设置隐私空间密码"
-                    "unlock" -> "先解锁隐私空间"
-                    "importing" -> "正在存入隐私空间"
-                    "failed" -> "有些文件没存进去"
+                when {
+                    consentExplainName != null -> "这是移动，不是复制"
+                    phase == "setup" -> "先设置隐私空间密码"
+                    phase == "unlock" -> "先解锁隐私空间"
+                    phase == "importing" -> "正在存入隐私空间"
+                    phase == "failed" -> "有些文件没存进去"
                     else -> "存入隐私空间？"
                 },
             )
@@ -2968,7 +3821,8 @@ fun VaultImportDialog(
             when (phase) {
                 "confirm" -> Column {
                     Text(
-                        "下面 ${items.size} 个文件会被加密存入隐私空间。存入后，原位置和相册里都看不到，" +
+                        "下面 ${items.size} 个文件会被加密移入隐私空间（这是移动，不是复制）：" +
+                            "存入成功后原位置的那份会删掉，原位置和相册里都看不到，" +
                             "只能在隐私空间里打开；以后可以再移出来。",
                     )
                     Spacer(Modifier.height(12.dp))
@@ -3014,10 +3868,20 @@ fun VaultImportDialog(
                 }
                 "setup" -> VaultImportSetupInline { startImport() }
                 "unlock" -> VaultImportUnlockInline(onExpectExternalUi) { startImport() }
-                "importing" -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text(progressText)
+                "importing" -> if (consentExplainName != null) {
+                    Column {
+                        Text(
+                            "「$consentExplainName」已经加密存入隐私空间。接下来系统会弹窗" +
+                                "问要不要删除原位置的那份——这是移动：同意后原位置的删掉、" +
+                                "隐私空间里的保留；取消则这个文件不存入，原文件留在原处。",
+                        )
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(progressText)
+                    }
                 }
                 "failed" -> Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -3034,17 +3898,23 @@ fun VaultImportDialog(
             }
         },
         confirmButton = {
-            when (phase) {
-                "confirm" -> Button(onClick = { proceedAfterConfirm() }) {
+            when {
+                consentExplainName != null -> Button(
+                    onClick = { consentExplainDeferred?.complete(true) },
+                ) { Text("知道了，继续") }
+                phase == "confirm" -> Button(onClick = { proceedAfterConfirm() }) {
                     Text("确认移入")
                 }
-                "failed" -> TextButton(onClick = onDismiss) { Text("知道了") }
+                phase == "failed" -> TextButton(onClick = onDismiss) { Text("知道了") }
                 else -> {}
             }
         },
         dismissButton = {
-            when (phase) {
-                "confirm", "setup", "unlock" ->
+            when {
+                consentExplainName != null -> TextButton(
+                    onClick = { consentExplainDeferred?.complete(false) },
+                ) { Text("不移入这个文件") }
+                phase == "confirm" || phase == "setup" || phase == "unlock" ->
                     TextButton(onClick = onDismiss) { Text("取消") }
                 else -> {}
             }
@@ -3095,7 +3965,10 @@ private fun VaultImportSetupInline(onReady: () -> Unit) {
     }
 }
 
-/** 移入弹窗里的内嵌解锁（密码 + 指纹）。 */
+/**
+ * 移入弹窗里的内嵌解锁：只在锁着时出现一次。已开指纹就直接弹指纹框
+ * （不用先点按钮、不用输密码），取消/失败才改输密码；解锁成功立刻继续移入。
+ */
 @Composable
 private fun VaultImportUnlockInline(
     onExpectExternalUi: (Boolean) -> Unit,
@@ -3106,88 +3979,101 @@ private fun VaultImportUnlockInline(
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    Column {
-        Text("隐私空间锁着，解锁后就会开始存入。")
-        Spacer(Modifier.height(14.dp))
-        VaultPinField(pin, { pin = it }, "密码", enabled = !busy)
-        if (error.isNotBlank()) {
-            Spacer(Modifier.height(10.dp))
-            Text(error, color = MaterialTheme.colorScheme.error)
-        }
-        Spacer(Modifier.height(14.dp))
-        Button(
-            enabled = !busy,
-            onClick = {
-                if (pin.isEmpty()) {
-                    error = "请先输入密码"
-                    return@Button
-                }
-                busy = true
-                error = ""
-                scope.launch {
-                    val result = Vault.unlockWithPin(context, pin)
-                    busy = false
-                    result.onSuccess { onReady() }
-                        .onFailure { error = it.message ?: "解锁失败" }
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("解锁并存入") }
-        if (Vault.biometricAvailable(context)) {
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(
-                onClick = {
-                    val activity = context as? FragmentActivity ?: run {
-                        error = "现在没法用指纹解锁，请输密码"
-                        return@OutlinedButton
-                    }
-                    val cipher = Vault.biometricCipher(context) ?: run {
-                        error = "指纹解锁已失效，请输密码"
-                        return@OutlinedButton
-                    }
-                    onExpectExternalUi(true)
-                    val prompt = BiometricPrompt(
-                        activity,
-                        ContextCompat.getMainExecutor(activity),
-                        object : BiometricPrompt.AuthenticationCallback() {
-                            override fun onAuthenticationSucceeded(
-                                result: BiometricPrompt.AuthenticationResult,
-                            ) {
-                                onExpectExternalUi(false)
-                                val authorized = result.cryptoObject?.cipher
-                                if (authorized != null &&
-                                    Vault.completeBiometricUnlock(authorized)
-                                ) {
-                                    onReady()
-                                } else {
-                                    error = "指纹解锁失败，请输密码"
-                                }
-                            }
+    val biometricReady = Vault.biometricAvailable(context)
+    var showPin by remember { mutableStateOf(!biometricReady) }
+    var biometricShowing by remember { mutableStateOf(false) }
+    var finished by remember { mutableStateOf(false) }
+    val pinVisible = showPin || !biometricReady
 
-                            override fun onAuthenticationError(
-                                errorCode: Int, errString: CharSequence,
-                            ) {
-                                onExpectExternalUi(false)
-                            }
-                        },
-                    )
-                    val info = BiometricPrompt.PromptInfo.Builder()
-                        .setTitle("打开隐私空间")
-                        .setSubtitle("验证指纹")
-                        .setAllowedAuthenticators(
-                            BiometricManager.Authenticators.BIOMETRIC_STRONG,
-                        )
-                        .setNegativeButtonText("用密码")
-                        .build()
-                    runCatching {
-                        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
-                    }.onFailure {
-                        onExpectExternalUi(false)
-                        error = "现在没法用指纹解锁，请输密码"
+    fun readyOnce() {
+        if (finished) return
+        finished = true
+        onReady()
+    }
+
+    fun tryBiometric() {
+        if (biometricShowing || finished) return
+        biometricShowing = true
+        launchVaultBiometricUnlock(
+            context = context,
+            onExpectExternalUi = onExpectExternalUi,
+            onSuccess = {
+                biometricShowing = false
+                readyOnce()
+            },
+            onError = { message ->
+                biometricShowing = false
+                showPin = true
+                if (message != null) error = message
+            },
+        )
+    }
+
+    // 锁着移入：用户主动移入才直接弹指纹，只弹一次；关弹窗就取消。
+    LaunchedEffect(Unit) {
+        if (biometricReady) tryBiometric()
+    }
+    DisposableEffect(Unit) {
+        onDispose { Vault.cancelBiometricPrompt() }
+    }
+
+    Column {
+        Text(
+            if (biometricReady && !pinVisible) {
+                "隐私空间锁着，验证指纹后就会开始存入，不用输密码。"
+            } else {
+                "隐私空间锁着，解锁后就会开始存入。"
+            },
+        )
+        Spacer(Modifier.height(14.dp))
+        if (pinVisible) {
+            VaultPinField(pin, { pin = it }, "密码", enabled = !busy)
+            if (error.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(error, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(14.dp))
+            Button(
+                enabled = !busy,
+                onClick = {
+                    if (pin.isEmpty()) {
+                        error = "请先输入密码"
+                        return@Button
+                    }
+                    busy = true
+                    error = ""
+                    scope.launch {
+                        val result = Vault.unlockWithPin(context, pin)
+                        busy = false
+                        result.onSuccess { readyOnce() }
+                            .onFailure { error = it.message ?: "解锁失败" }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("指纹解锁") }
+            ) { Text("解锁并存入") }
+            if (biometricReady) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { tryBiometric() },
+                    enabled = !biometricShowing,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("指纹解锁") }
+            }
+        } else {
+            if (error.isNotBlank()) {
+                Text(error, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(10.dp))
+            }
+            Button(
+                onClick = { tryBiometric() },
+                enabled = !biometricShowing,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("指纹解锁并存入") }
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = { showPin = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("用密码解锁") }
         }
     }
 }

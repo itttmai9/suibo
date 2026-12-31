@@ -346,6 +346,54 @@ class PureLogicTest {
     }
 
     @Test
+    fun coverCandidates_avoidOpeningBlackFrame() {
+        val times = coverCandidateTimesUs(600_000)
+        assertTrue(times.size >= 6)
+        assertTrue(times.first() >= 30_000_000L)
+        assertTrue(times.all { it in 0..599_500_000L })
+        assertEquals(times.distinct(), times)
+        assertEquals(
+            listOf(1_000_000L, 3_000_000L, 5_000_000L, 8_000_000L),
+            coverCandidateTimesUs(0),
+        )
+    }
+
+    @Test
+    fun nearBlackPixels_onlyAlmostPureBlack() {
+        val black = IntArray(100) { 0xFF000000.toInt() }
+        val darkScene = IntArray(100) { 0xFF101820.toInt() }
+        val withSubject = IntArray(100) { 0xFF000000.toInt() }
+        repeat(5) { withSubject[it] = 0xFFFFFFFF.toInt() }
+        assertTrue(isNearBlackPixels(black))
+        assertFalse(isNearBlackPixels(darkScene))
+        assertFalse(isNearBlackPixels(withSubject))
+        assertFalse(isNearBlackPixels(IntArray(0)))
+    }
+
+    @Test
+    fun resolveContinueItem_usesCurrentLibraryVideo() {
+        val old = item("a.mp4", size = 123).copy(
+            id = "old-id",
+            uriString = "content://old",
+            filePath = "/storage/emulated/0/Download/a.mp4",
+            durationMs = 0,
+        )
+        val current = item("a.mp4", size = 123).copy(
+            id = "content://new",
+            uriString = "content://new",
+            filePath = "/storage/emulated/0/Download/a.mp4",
+            durationMs = 600_000,
+        )
+        val resolved = resolveContinueItem(
+            ProgressRecord(old, 60_000, 600_000, 1),
+            listOf(current),
+        )
+        assertEquals("old-id", resolved.id)
+        assertEquals("content://new", resolved.uriString)
+        assertEquals(600_000L, resolved.durationMs)
+    }
+
+    @Test
     fun prefetchRange() {
         assertEquals(0..15, prefetchIndices(5, 9, 100))
         assertEquals(0..6, prefetchIndices(0, 0, 100))

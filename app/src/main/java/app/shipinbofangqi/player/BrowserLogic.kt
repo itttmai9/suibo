@@ -5,7 +5,7 @@ import java.util.Calendar
 
 /**
  * 浏览器纯逻辑：地址判定、联想合并、历史分组、标签持久化、
- * 页内查找计数、错误文案、缩放档位。不依赖 Android，方便单测。
+ * 页内查找计数、错误文案、在线播放的播放列表改写。不依赖 Android，方便单测。
  * 界面和 WebView 在 Browser.kt，嗅探/广告域名在 Sniff.kt。
  */
 
@@ -351,26 +351,33 @@ fun browserHttpErrorMessage(statusCode: Int): String = when (statusCode) {
     else -> "网站返回了错误（$statusCode）。"
 }
 
-// ---- 页面缩放 ----
+// ---- 在线播放：m3u8 播放列表改写 ----
 
-const val BROWSER_TEXT_ZOOM_MIN = 50
-const val BROWSER_TEXT_ZOOM_MAX = 200
-const val BROWSER_TEXT_ZOOM_STEP = 10
-
-fun clampBrowserTextZoom(zoom: Int): Int =
-    zoom.coerceIn(BROWSER_TEXT_ZOOM_MIN, BROWSER_TEXT_ZOOM_MAX)
-
-/** 缩放加一档/减一档（direction 正数放大、负数缩小），到头就不动。 */
-fun stepBrowserTextZoom(current: Int, direction: Int): Int {
-    val base = clampBrowserTextZoom(current)
-    // 先对齐到 10 的倍数再加减，免得 105 这种值越调越怪
-    val aligned = (base / BROWSER_TEXT_ZOOM_STEP) * BROWSER_TEXT_ZOOM_STEP
-    val next = when {
-        direction > 0 -> if (aligned < base) aligned + BROWSER_TEXT_ZOOM_STEP
-            else base + BROWSER_TEXT_ZOOM_STEP
-        direction < 0 -> if (aligned == base) base - BROWSER_TEXT_ZOOM_STEP
-            else aligned
-        else -> base
+/**
+ * 把 m3u8 里的分片/子列表/密钥地址改写成走本地代理的地址，
+ * 这样每个分片请求都能带上 Cookie/Referer/UA。
+ * baseUrl 是播放列表本身的最终地址（跟过跳转后的），相对地址按它补全；
+ * wrap 把补全后的真实地址包成代理地址。改不动的行原样保留。
+ */
+fun rewriteHlsPlaylist(text: String, baseUrl: String, wrap: (String) -> String): String {
+    fun resolve(ref: String): String? {
+        val r = ref.trim()
+        if (r.isEmpty() || r.startsWith("data:", true)) return null
+        return runCatching { java.net.URI(baseUrl).resolve(r).toString() }
+            .getOrNull()
+            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
     }
-    return clampBrowserTextZoom(next)
+    val uriAttr = Regex("""URI="([^"]+)"""")
+    return text.lineSequence().joinToString("\n") { rawLine ->
+        val line = rawLine.trimEnd('\r')
+        val trimmed = line.trim()
+        when {
+            trimmed.isEmpty() -> line
+            trimmed.startsWith("#") -> uriAttr.replace(line) { m ->
+                val resolved = resolve(m.groupValues[1])
+                if (resolved == null) m.value else "URI=\"" + wrap(resolved) + "\""
+            }
+            else -> resolve(trimmed)?.let { wrap(it) } ?: line
+        }
+    }
 }

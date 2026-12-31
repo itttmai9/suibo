@@ -28,6 +28,8 @@ data class SniffItem(
     val referer: String = "",
     val width: Int = 0,
     val height: Int = 0,
+    /** 视频封面图（页面 poster / og:image），没有为空。列表缩略图用。 */
+    val posterUrl: String = "",
 )
 
 private val SNIFF_VIDEO_EXTS = setOf(
@@ -163,10 +165,9 @@ fun normalizeSniffUrl(url: String): String {
 
 /** 从 URL 里看清晰度线索：1080p、4K、1920x1080 这类；m3u8/mpd 标「分片流」。 */
 fun sniffQualityHint(url: String): String {
-    val ext = sniffUrlExtension(url)
-    if (ext == "m3u8" || ext == "mpd") return "分片流"
     val u = url.lowercase()
-    Regex("(2160|1440|1080|720|480|360|240)p\\b").find(u)?.let {
+    // 先认分辨率：hls-1080p-xxx.m3u8 这种要显示 1080p，别被「分片流」盖掉
+    Regex("(2160|1440|1080|720|540|480|360|240)p(?![0-9])").find(u)?.let {
         return "${it.groupValues[1]}p"
     }
     if (Regex("\\b4k\\b|uhd").containsMatchIn(u)) return "4K"
@@ -174,6 +175,8 @@ fun sniffQualityHint(url: String): String {
         val h = it.groupValues[2].toIntOrNull() ?: 0
         if (h in 144..4320) return "${h}p"
     }
+    val ext = sniffUrlExtension(url)
+    if (ext == "m3u8" || ext == "mpd") return "分片流"
     return ""
 }
 
@@ -245,6 +248,7 @@ private fun mergeSniffItem(a: SniffItem, b: SniffItem): SniffItem {
         referer = a.referer.ifEmpty { b.referer },
         width = if (a.width > 0) a.width else b.width,
         height = if (a.height > 0) a.height else b.height,
+        posterUrl = a.posterUrl.ifEmpty { b.posterUrl },
     )
 }
 
@@ -267,6 +271,7 @@ fun makeSniffItem(
     width: Int = 0,
     height: Int = 0,
     sizeBytes: Long = -1L,
+    posterUrl: String = "",
 ): SniffItem? {
     val cleanUrl = url.trim().let { if (it.startsWith("//")) "https:$it" else it }
     val kind = classifySniffUrl(cleanUrl, mimeHint) ?: return null
@@ -282,6 +287,9 @@ fun makeSniffItem(
         referer = referer,
         width = width,
         height = height,
+        posterUrl = posterUrl.trim()
+            .takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            ?: "",
     )
 }
 
@@ -420,4 +428,296 @@ fun decodeVideodlJson(data: String): String? {
         while (b64.length % 4 != 0) b64 += "="
         String(Base64.getDecoder().decode(b64), Charsets.UTF_8)
     }.getOrNull()
+}
+
+// ---- 嗅探列表筛选（自由组合，没有固定档位）----
+
+/** 排序方式；方向（大到小/小到大）单独记。默认 = 嗅探到的先后顺序。 */
+enum class SniffSort(val label: String, val key: String) {
+    DEFAULT("默认", "default"),
+    SIZE("大小", "size"),
+    RESOLUTION("分辨率", "resolution"),
+    NAME("名称", "name"),
+    ;
+
+    companion object {
+        fun fromKey(key: String?): SniffSort =
+            entries.firstOrNull { it.key == key } ?: DEFAULT
+    }
+}
+
+/**
+ * 一次筛选的全部条件，自由组合：
+ * kinds 空 = 全部类型，非空 = 只看选中的（可多选）；
+ * 大小自己填最小/最大 MB（空 = 不限）；分辨率自己填宽/高范围（空 = 不限）。
+ * 文本原样保存，解析错误时按不限处理并给出提示，不藏东西。
+ */
+data class SniffFilter(
+    val kinds: Set<SniffKind> = emptySet(),
+    val minMbText: String = "",
+    val maxMbText: String = "",
+    val minWidthText: String = "",
+    val maxWidthText: String = "",
+    val minHeightText: String = "",
+    val maxHeightText: String = "",
+    val sort: SniffSort = SniffSort.DEFAULT,
+    val sortDescending: Boolean = true,
+) {
+    /** 有没有真正限制了范围（排序不算筛选）。 */
+    val restricted: Boolean
+        get() = kinds.isNotEmpty() ||
+            listOf(minMbText, maxMbText, minWidthText, maxWidthText, minHeightText, maxHeightText)
+                .any { it.isNotBlank() }
+}
+
+private const val SNIFF_MB_BYTES = 1024L * 1024L
+
+/** 大小范围解析结果：error 不为空表示填得不对（界面提示，筛选先按不限）。 */
+data class SniffSizeRange(val minBytes: Long?, val maxBytes: Long?, val error: String?)
+
+/** 解析最小/最大 MB（可填小数，空 = 不限，两头都含）。两个都空 = 不限，不是错误。 */
+fun parseSniffSizeRangeMb(minText: String, maxText: String): SniffSizeRange {
+    fun parseOne(text: String, which: String): Pair<Long?, String?> {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return null to null
+        val mb = cleaned.toDoubleOrNull()
+            ?: return null to "${which}要填数字，比如 10 或 1.5"
+        if (mb.isNaN() || mb.isInfinite() || mb < 0) return null to "${which}不能是负数"
+        if (mb > 1_000_000.0) return null to "${which}填得太大了"
+        return Math.round(mb * SNIFF_MB_BYTES) to null
+    }
+    val (minBytes, minError) = parseOne(minText, "最小大小")
+    if (minError != null) return SniffSizeRange(null, null, minError)
+    val (maxBytes, maxError) = parseOne(maxText, "最大大小")
+    if (maxError != null) return SniffSizeRange(null, null, maxError)
+    if (minBytes != null && maxBytes != null && minBytes > maxBytes) {
+        return SniffSizeRange(null, null, "最小大小比最大大小还大，换过来填")
+    }
+    return SniffSizeRange(minBytes, maxBytes, null)
+}
+
+/** 分辨率范围解析结果（宽/高各自的最小最大值，空 = 不限，两头都含）。 */
+data class SniffResolutionRange(
+    val minWidth: Int?,
+    val maxWidth: Int?,
+    val minHeight: Int?,
+    val maxHeight: Int?,
+    val error: String?,
+)
+
+fun parseSniffResolutionRange(
+    minWidthText: String,
+    maxWidthText: String,
+    minHeightText: String,
+    maxHeightText: String,
+): SniffResolutionRange {
+    fun parseOne(text: String, which: String): Pair<Int?, String?> {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return null to null
+        val value = cleaned.toIntOrNull()
+            ?: return null to "${which}要填整数，比如 720"
+        if (value < 0) return null to "${which}不能是负数"
+        if (value > 100_000) return null to "${which}填得太大了"
+        return value to null
+    }
+    val fields = listOf(
+        parseOne(minWidthText, "最小宽度"),
+        parseOne(maxWidthText, "最大宽度"),
+        parseOne(minHeightText, "最小高度"),
+        parseOne(maxHeightText, "最大高度"),
+    )
+    fields.firstOrNull { it.second != null }?.let {
+        return SniffResolutionRange(null, null, null, null, it.second)
+    }
+    val (minW, maxW, minH, maxH) = fields.map { it.first }
+    if (minW != null && maxW != null && minW > maxW) {
+        return SniffResolutionRange(null, null, null, null, "最小宽度比最大宽度还大，换过来填")
+    }
+    if (minH != null && maxH != null && minH > maxH) {
+        return SniffResolutionRange(null, null, null, null, "最小高度比最大高度还大，换过来填")
+    }
+    return SniffResolutionRange(minW, maxW, minH, maxH, null)
+}
+
+/** 一条资源的大小：先用自带的，再用后来补查到的；都不知道返回 -1。 */
+fun sniffItemSizeBytes(item: SniffItem, sizes: Map<String, Long>): Long = when {
+    item.sizeBytes > 0 -> item.sizeBytes
+    (sizes[item.url] ?: -1L) > 0 -> sizes.getValue(item.url)
+    else -> -1L
+}
+
+/**
+ * 一条资源的宽高：页面扫到的优先；高没有时从清晰度线索推
+ * （1080p -> 1080，4K -> 2160）；推不出来是 0（不知道）。
+ */
+fun sniffItemResolution(item: SniffItem): Pair<Int, Int> {
+    var height = item.height
+    if (height <= 0) {
+        height = when {
+            item.qualityHint == "4K" -> 2160
+            item.qualityHint.endsWith("p") ->
+                item.qualityHint.dropLast(1).toIntOrNull() ?: 0
+            else -> 0
+        }
+    }
+    return item.width to height
+}
+
+/**
+ * 筛选结果。matched 是条件对得上的；unknown 是大小/分辨率还不知道、
+ * 没法判断对不对得上的：填了范围时它们不被藏起来，单独一组排最后。
+ * 没填范围时 unknown 为空。
+ */
+data class SniffFilterOutcome(
+    val matched: List<SniffItem>,
+    val unknown: List<SniffItem>,
+    val restricted: Boolean,
+) {
+    /** 界面上真正显示的全部（一键下载就下这些）。 */
+    val shown: List<SniffItem> get() = matched + unknown
+
+    /** 兼容旧名字：大小/分辨率未知的那组。 */
+    val unknownSize: List<SniffItem> get() = unknown
+
+    val sizeRestricted: Boolean get() = restricted
+}
+
+private fun sniffSortComparator(
+    filter: SniffFilter,
+    sizes: Map<String, Long>,
+): Comparator<SniffItem>? {
+    fun byName(a: SniffItem, b: SniffItem): Int {
+        val byFile = a.fileName.lowercase().compareTo(b.fileName.lowercase())
+        return if (byFile != 0) byFile else a.url.compareTo(b.url)
+    }
+    val desc = filter.sortDescending
+    return when (filter.sort) {
+        SniffSort.DEFAULT -> null
+        SniffSort.NAME -> Comparator { a, b ->
+            val c = byName(a, b)
+            if (desc) -c else c
+        }
+        SniffSort.SIZE -> Comparator { a, b ->
+            val sizeA = sniffItemSizeBytes(a, sizes)
+            val sizeB = sniffItemSizeBytes(b, sizes)
+            when {
+                // 大小未知的永远排最后，两个方向都一样
+                sizeA < 0 && sizeB < 0 -> byName(a, b)
+                sizeA < 0 -> 1
+                sizeB < 0 -> -1
+                sizeA != sizeB -> if (desc) sizeB.compareTo(sizeA) else sizeA.compareTo(sizeB)
+                else -> byName(a, b)
+            }
+        }
+        SniffSort.RESOLUTION -> Comparator { a, b ->
+            val (wA, hA) = sniffItemResolution(a)
+            val (wB, hB) = sniffItemResolution(b)
+            val pixelsA = if (wA > 0 && hA > 0) wA.toLong() * hA else hA.toLong()
+            val pixelsB = if (wB > 0 && hB > 0) wB.toLong() * hB else hB.toLong()
+            when {
+                pixelsA <= 0 && pixelsB <= 0 -> byName(a, b)
+                pixelsA <= 0 -> 1
+                pixelsB <= 0 -> -1
+                pixelsA != pixelsB ->
+                    if (desc) pixelsB.compareTo(pixelsA) else pixelsA.compareTo(pixelsB)
+                hA != hB -> if (desc) hB.compareTo(hA) else hA.compareTo(hB)
+                else -> byName(a, b)
+            }
+        }
+    }
+}
+
+/**
+ * 嗅探列表筛选：类型多选 + 大小范围 + 分辨率范围 + 搜索词一起生效，
+ * 再按选的排序。纯函数，不读界面状态，方便单测。
+ * 范围填错时按不限处理（不藏东西），错误提示由解析函数单独拿。
+ */
+fun filterSniffItems(
+    items: List<SniffItem>,
+    sizes: Map<String, Long> = emptyMap(),
+    filter: SniffFilter = SniffFilter(),
+    query: String = "",
+    kindLabel: (SniffKind) -> String = { it.label },
+): SniffFilterOutcome {
+    val sizeRange = parseSniffSizeRangeMb(filter.minMbText, filter.maxMbText)
+        .takeIf { it.error == null } ?: SniffSizeRange(null, null, null)
+    val resRange = parseSniffResolutionRange(
+        filter.minWidthText, filter.maxWidthText, filter.minHeightText, filter.maxHeightText,
+    ).takeIf { it.error == null }
+        ?: SniffResolutionRange(null, null, null, null, null)
+    val sizeRestricted = sizeRange.minBytes != null || sizeRange.maxBytes != null
+    val resRestricted = resRange.minWidth != null || resRange.maxWidth != null ||
+        resRange.minHeight != null || resRange.maxHeight != null
+
+    val q = query.trim().lowercase()
+    fun matchesQuery(item: SniffItem): Boolean {
+        if (q.isEmpty()) return true
+        return item.fileName.lowercase().contains(q) ||
+            item.url.lowercase().contains(q) ||
+            kindLabel(item.kind).contains(q) ||
+            item.kind.label.contains(q) ||
+            item.qualityHint.lowercase().contains(q) ||
+            sniffUrlHost(item.url).contains(q)
+    }
+
+    val matched = mutableListOf<SniffItem>()
+    val unknown = mutableListOf<SniffItem>()
+    for (item in items) {
+        if (filter.kinds.isNotEmpty() && item.kind !in filter.kinds) continue
+        if (!matchesQuery(item)) continue
+        var isUnknown = false
+        if (sizeRestricted) {
+            val size = sniffItemSizeBytes(item, sizes)
+            if (size < 0) {
+                isUnknown = true
+            } else if ((sizeRange.minBytes != null && size < sizeRange.minBytes) ||
+                (sizeRange.maxBytes != null && size > sizeRange.maxBytes)
+            ) {
+                continue
+            }
+        }
+        if (resRestricted) {
+            val (w, h) = sniffItemResolution(item)
+            val widthRestricted = resRange.minWidth != null || resRange.maxWidth != null
+            val heightRestricted = resRange.minHeight != null || resRange.maxHeight != null
+            if ((widthRestricted && w <= 0) || (heightRestricted && h <= 0)) {
+                isUnknown = true
+            } else if ((resRange.minWidth != null && w < resRange.minWidth) ||
+                (resRange.maxWidth != null && w > resRange.maxWidth) ||
+                (resRange.minHeight != null && h < resRange.minHeight) ||
+                (resRange.maxHeight != null && h > resRange.maxHeight)
+            ) {
+                continue
+            }
+        }
+        if (isUnknown) unknown += item else matched += item
+    }
+    val comparator = sniffSortComparator(filter, sizes)
+    return SniffFilterOutcome(
+        matched = if (comparator == null) matched else matched.sortedWith(comparator),
+        unknown = if (comparator == null) unknown else unknown.sortedWith(comparator),
+        restricted = sizeRestricted || resRestricted,
+    )
+}
+
+/**
+ * 类型标签上的个数：按当前大小/分辨率/搜索条件算（不含类型选择本身），
+ * 未知组也算在内，因为它们会显示出来。key 为 null 是「全部」。
+ */
+fun sniffTypeCounts(
+    items: List<SniffItem>,
+    sizes: Map<String, Long> = emptyMap(),
+    filter: SniffFilter = SniffFilter(),
+    query: String = "",
+    kindLabel: (SniffKind) -> String = { it.label },
+): Map<SniffKind?, Int> {
+    val base = filter.copy(kinds = emptySet())
+    val counts = mutableMapOf<SniffKind?, Int>()
+    counts[null] = filterSniffItems(items, sizes, base, query, kindLabel).shown.size
+    for (kind in SniffKind.entries) {
+        counts[kind] = filterSniffItems(
+            items, sizes, base.copy(kinds = setOf(kind)), query, kindLabel,
+        ).shown.size
+    }
+    return counts
 }

@@ -3,7 +3,6 @@ package app.shipinbofangqi.player
 import android.provider.Settings as SystemSettings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -11,8 +10,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -37,7 +33,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -80,10 +75,10 @@ private data class SettingsGroupDef(
 )
 
 private val GROUPS = listOf(
-    SettingsGroupDef("appearance", "外观", "模式、颜色、大小", AppIcons.Palette),
-    SettingsGroupDef("video", "视频", "倍速、手势、字幕", AppIcons.VideoLibrary),
-    SettingsGroupDef("music", "音乐", "倍速、均衡器、歌词", AppIcons.MusicNote),
-    SettingsGroupDef("download", "下载", "清晰度、保存位置", AppIcons.Download),
+    SettingsGroupDef("appearance", "外观", "模式、大小", AppIcons.Palette),
+    SettingsGroupDef("video", "视频", "手势、字幕", AppIcons.VideoLibrary),
+    SettingsGroupDef("music", "音乐", "均衡器、歌词", AppIcons.MusicNote),
+    SettingsGroupDef("download", "下载", "保存位置、同时下载", AppIcons.Download),
     SettingsGroupDef("browser", "浏览器与脚本", "搜索引擎、脚本", AppIcons.Globe),
     SettingsGroupDef("privacy", "隐私", "应用锁、封面", AppIcons.Shield),
     SettingsGroupDef("about", "关于", "版本、日志", AppIcons.Info),
@@ -376,79 +371,6 @@ private fun AppearanceSettings(store: Store) {
                 store.updateSettings { it.copy(themeMode = ThemeMode.entries[idx]) }
             },
         )
-        Spacer(Modifier.height(14.dp))
-        SectionLabel("主色")
-        Spacer(Modifier.height(8.dp))
-        val choices = listOf(
-            Triple(ColorChoice.BLUE, "蓝", Color(0xFF1B6EF3)),
-            Triple(ColorChoice.GREEN, "绿", Color(0xFF1E8A4C)),
-            Triple(ColorChoice.ORANGE, "橙", Color(0xFFE56A00)),
-            Triple(ColorChoice.PINK, "粉", Color(0xFFD6336C)),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            choices.forEach { (choice, name, color) ->
-                ColorDot(
-                    name = name,
-                    color = color,
-                    selected = settings.colorChoice == choice,
-                    onClick = {
-                        store.updateSettings { it.copy(colorChoice = choice) }
-                    },
-                )
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        val wallpaperSelected = settings.colorChoice == ColorChoice.WALLPAPER
-        val wallpaperBg by animateColorAsState(
-            if (wallpaperSelected) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            },
-            tween(180),
-            label = "wallpaperBg",
-        )
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(wallpaperBg)
-                .clickable {
-                    store.updateSettings { it.copy(colorChoice = ColorChoice.WALLPAPER) }
-                }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                RadioButton(
-                    selected = wallpaperSelected,
-                    onClick = {
-                        store.updateSettings { it.copy(colorChoice = ColorChoice.WALLPAPER) }
-                    },
-                    modifier = Modifier.scale(0.85f),
-                )
-            }
-            Spacer(Modifier.width(4.dp))
-            Text(
-                "跟随壁纸",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (wallpaperSelected) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                "从壁纸取色",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (wallpaperSelected) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
     }
     SettingCard(1) {
         var showSlider by remember { mutableStateOf(false) }
@@ -498,100 +420,13 @@ private fun AppearanceSettings(store: Store) {
 }
 
 @Composable
-private fun ColorDot(
-    name: String,
-    color: Color,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val ring by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-        tween(180),
-        label = "colorRing",
-    )
-    Column(
-        Modifier
-            .width(52.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
-            Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(color)
-                .border(2.5.dp, ring, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (selected) {
-                Icon(
-                    AppIcons.Check,
-                    contentDescription = "已选",
-                    tint = Color.White,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        }
-        Spacer(Modifier.height(3.dp))
-        Text(
-            name,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) {
-                MaterialTheme.colorScheme.onSurface
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
-    }
-}
-
-@Composable
 private fun PlaybackSettings(store: Store) {
     val settings = store.settings
-    var showCustomSpeed by remember { mutableStateOf(false) }
     var showCustomStep by remember { mutableStateOf(false) }
     var showCustomLongPress by remember { mutableStateOf(false) }
     var showMoreGestures by remember { mutableStateOf(false) }
 
     SettingCard(0) {
-        SectionLabel("默认倍速")
-        Spacer(Modifier.height(8.dp))
-        // 只露最常用的几个，其余走「自定义」
-        val presets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        val presetIdx = presets.indexOfFirst { abs(it - settings.defaultSpeed) < 0.01f }
-        ChipRow(
-            options = presets.map { formatSpeed(it) } + listOf(
-                if (presetIdx >= 0) "自定义" else "自定义 ${formatSpeed(settings.defaultSpeed)}"
-            ),
-            selectedIndex = if (presetIdx >= 0) presetIdx else presets.size,
-            onSelect = { idx ->
-                if (idx < presets.size) {
-                    store.updateSettings { it.copy(defaultSpeed = presets[idx]) }
-                } else {
-                    showCustomSpeed = true
-                }
-            },
-        )
-        if (showCustomSpeed) {
-            CustomNumberDialog(
-                title = "自定义倍速",
-                initial = settings.defaultSpeed,
-                min = 0.5f,
-                max = 3.0f,
-                unit = "x",
-                onConfirm = { v ->
-                    store.updateSettings { it.copy(defaultSpeed = clampSpeed(v)) }
-                    showCustomSpeed = false
-                },
-                onDismiss = { showCustomSpeed = false },
-            )
-        }
-    }
-
-    SettingCard(1) {
         SectionLabel("播放方向")
         Spacer(Modifier.height(8.dp))
         ChipRow(
@@ -635,7 +470,7 @@ private fun PlaybackSettings(store: Store) {
         )
     }
 
-    SettingCard(2) {
+    SettingCard(1) {
         SectionLabel("双击快进 / 快退")
         Spacer(Modifier.height(8.dp))
         val options = listOf(5, 10, 15, 30)

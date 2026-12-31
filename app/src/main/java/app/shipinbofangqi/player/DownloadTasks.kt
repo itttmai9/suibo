@@ -167,7 +167,27 @@ object TaskStore {
     @Synchronized
     fun update(task: DownloadTask, persistNow: Boolean = false) {
         if (task.id in deletedIds) return
-        _tasks.value = _tasks.value.map { if (it.id == task.id) task.copy() else it }
+        _tasks.value = _tasks.value.map { existing ->
+            if (existing.id != task.id) {
+                existing
+            } else {
+                val copy = task.copy()
+                // 下载线程拿的是旧副本，它上报进度（解析中/下载中）时
+                // 不能把用户刚点的「已暂停/已取消」覆盖回去——
+                // 以前就是这样，点暂停后不到一秒又被进度上报改回下载中，
+                // 线程检查状态时永远看不到暂停，等于暂停没反应。
+                // 进度数字照常更新，只保住用户定的状态。
+                if ((existing.status == TaskStatus.PAUSED ||
+                        existing.status == TaskStatus.CANCELLED) &&
+                    (copy.status == TaskStatus.PARSING ||
+                        copy.status == TaskStatus.DOWNLOADING)
+                ) {
+                    copy.status = existing.status
+                    copy.speedBps = 0
+                }
+                copy
+            }
+        }
         if (persistNow) persist()
     }
 

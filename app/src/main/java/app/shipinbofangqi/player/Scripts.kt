@@ -247,7 +247,13 @@ data class StoredScript(
     val code: String,
     val enabled: Boolean = true,
     val updatedAt: Long = System.currentTimeMillis(),
+    /** 内置脚本：随 App 打包，只能开关，不能删。 */
+    val builtin: Boolean = false,
 )
+
+/** 内置 XVideos 下载脚本的固定 id（开关状态单独存，默认关）。 */
+const val BUILTIN_XVIDEOS_SCRIPT_ID = "builtin-xvideos-downloader"
+private const val BUILTIN_XVIDEOS_ASSET = "builtin/xvideos-downloader.user.js"
 
 object ScriptStore {
     private const val PREFS = "userscripts"
@@ -256,6 +262,57 @@ object ScriptStore {
 
     @Volatile
     private var cache: List<StoredScript>? = null
+
+    @Volatile
+    private var builtinCache: StoredScript? = null
+
+    private const val BUILTIN_ENABLED_KEY = "builtin_xvideos_enabled"
+
+    /**
+     * 内置 XVideos 下载脚本（assets 里打包的那份）。默认关，
+     * 开关状态单独存；读不到/解析不了返回 null，不影响用户脚本。
+     */
+    fun loadBuiltin(context: Context): StoredScript? {
+        val app = context.applicationContext
+        val enabled = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(BUILTIN_ENABLED_KEY, false)
+        builtinCache?.let { return it.copy(enabled = enabled) }
+        val code = runCatching {
+            app.assets.open(BUILTIN_XVIDEOS_ASSET).use { input ->
+                String(input.readBytes(), Charsets.UTF_8)
+            }
+        }.getOrNull() ?: return null
+        val meta = parseUserScriptMeta(code) ?: return null
+        val script = StoredScript(
+            id = BUILTIN_XVIDEOS_SCRIPT_ID,
+            meta = meta,
+            code = code,
+            enabled = enabled,
+            builtin = true,
+        )
+        builtinCache = script
+        return script
+    }
+
+    fun setBuiltinEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(BUILTIN_ENABLED_KEY, enabled).apply()
+    }
+
+    /**
+     * 注入时真正要跑的脚本：用户脚本 + 开着的内置脚本。
+     * 用户自己也导入了同一脚本（同名+同命名空间）且开着时，
+     * 内置那份跳过，免得跑两遍。
+     */
+    fun loadForInjection(context: Context): List<StoredScript> {
+        val user = load(context)
+        val builtin = loadBuiltin(context)?.takeIf { it.enabled } ?: return user
+        val duplicated = user.any {
+            it.enabled && it.meta.name == builtin.meta.name &&
+                it.meta.namespace == builtin.meta.namespace
+        }
+        return if (duplicated) user else user + builtin
+    }
 
     @Synchronized
     fun load(context: Context): List<StoredScript> {
@@ -307,6 +364,10 @@ object ScriptStore {
 
     @Synchronized
     fun setEnabled(context: Context, id: String, enabled: Boolean): List<StoredScript> {
+        if (id == BUILTIN_XVIDEOS_SCRIPT_ID) {
+            setBuiltinEnabled(context, enabled)
+            return load(context)
+        }
         val next = load(context).map { if (it.id == id) it.copy(enabled = enabled) else it }
         save(context, next)
         return next
@@ -314,6 +375,8 @@ object ScriptStore {
 
     @Synchronized
     fun delete(context: Context, id: String): List<StoredScript> {
+        // 内置脚本不能删，只能开关
+        if (id == BUILTIN_XVIDEOS_SCRIPT_ID) return load(context)
         val next = load(context).filterNot { it.id == id }
         save(context, next)
         // 连脚本存的值一起清掉
@@ -1006,7 +1069,7 @@ fun injectUserScripts(
     token: String,
     alreadyInjected: MutableSet<String>,
 ) {
-    val scripts = runCatching { ScriptStore.load(context) }.getOrDefault(emptyList())
+    val scripts = runCatching { ScriptStore.loadForInjection(context) }.getOrDefault(emptyList())
     for (script in scripts) {
         if (!script.enabled) continue
         val isStart = script.meta.runAt == "document-start"
@@ -1026,18 +1089,19 @@ fun injectUserScripts(
 
 private fun demoStoredScripts(): List<StoredScript> = listOf(
     StoredScript(
-        id = "demo-xvideos",
+        id = BUILTIN_XVIDEOS_SCRIPT_ID,
         meta = UserScriptMeta(
             name = "XVideos 一键下载",
             namespace = "local.xvideos.downloader",
-            version = "3.9.5",
+            version = "3.9.6",
             description = "作者主页自由勾选批量下载；单个视频一键下载",
             matches = listOf("*://*.xvideos.com/*", "*://xvideos.com/*"),
             grants = listOf("GM_download", "GM_xmlhttpRequest", "unsafeWindow"),
             runAt = "document-idle",
         ),
         code = "// ==UserScript==\n// @name XVideos 一键下载\n// ==/UserScript==\n",
-        enabled = true,
+        enabled = false,
+        builtin = true,
     ),
     StoredScript(
         id = "demo-night",
@@ -1073,7 +1137,22 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var scripts by remember {
-        mutableStateOf(if (demo) demoStoredScripts() else ScriptStore.load(context))
+        mutableStateOf(
+            if (demo) {
+                demoStoredScripts().filterNot { it.builtin }
+            } else {
+                ScriptStore.load(context)
+            }
+        )
+    }
+    var builtinScript by remember {
+        mutableStateOf(
+            if (demo) {
+                demoStoredScripts().firstOrNull { it.builtin }
+            } else {
+                ScriptStore.loadBuiltin(context)
+            }
+        )
     }
     var showPaste by remember { mutableStateOf(false) }
     var showUrl by remember { mutableStateOf(false) }
@@ -1209,7 +1288,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                 )
             }
             Spacer(Modifier.height(8.dp))
-            if (scripts.isEmpty()) {
+            if (scripts.isEmpty() && builtinScript == null) {
                 Text(
                     "还没有脚本。把脚本文件（.user.js）导进来就能用。",
                     style = MaterialTheme.typography.bodyMedium,
@@ -1217,7 +1296,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                     modifier = Modifier.padding(vertical = 12.dp),
                 )
             } else {
-                scripts.forEachIndexed { index, script ->
+                (listOfNotNull(builtinScript) + scripts).forEachIndexed { index, script ->
                     if (index > 0) Spacer(Modifier.height(4.dp))
                     Row(
                         Modifier
@@ -1235,6 +1314,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                                 overflow = TextOverflow.Ellipsis,
                             )
                             val sub = listOf(
+                                if (script.builtin) "内置" else "",
                                 if (script.meta.version.isNotEmpty()) {
                                     "版本 ${script.meta.version}"
                                 } else "",
@@ -1258,22 +1338,35 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        IconButton(onClick = { deleting = script }) {
-                            Icon(
-                                AppIcons.Trash,
-                                contentDescription = "删除脚本",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        if (!script.builtin) {
+                            IconButton(onClick = { deleting = script }) {
+                                Icon(
+                                    AppIcons.Trash,
+                                    contentDescription = "删除脚本",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         Switch(
                             checked = script.enabled,
                             onCheckedChange = { on ->
-                                scripts = if (demo) {
-                                    scripts.map {
-                                        if (it.id == script.id) it.copy(enabled = on) else it
+                                if (script.builtin) {
+                                    builtinScript = script.copy(enabled = on)
+                                    if (!demo) {
+                                        ScriptStore.setBuiltinEnabled(context, on)
                                     }
                                 } else {
-                                    ScriptStore.setEnabled(context, script.id, on)
+                                    scripts = if (demo) {
+                                        scripts.map {
+                                            if (it.id == script.id) {
+                                                it.copy(enabled = on)
+                                            } else {
+                                                it
+                                            }
+                                        }
+                                    } else {
+                                        ScriptStore.setEnabled(context, script.id, on)
+                                    }
                                 }
                             },
                         )

@@ -38,15 +38,8 @@ object Engine {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    fun qualityMaxHeight(context: Context): Int {
-        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        return when (prefs.getString("quality", "highest")) {
-            "720" -> 720
-            "480" -> 480
-            "direct" -> -1
-            else -> 0
-        }
-    }
+    /** 清晰度设置已删：固定最高清（0 = 不限高），旧版本存的值一律忽略。 */
+    fun qualityMaxHeight(context: Context): Int = 0
 
     fun isWifi(context: Context): Boolean {
         val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
@@ -99,19 +92,46 @@ object Engine {
         return conn
     }
 
+    // 每个任务正在用的网络连接。点暂停/删除时直接断开，
+    // 不用等当前分片/这一段数据慢慢下完，网络立刻停。
+    private val activeConns =
+        java.util.concurrent.ConcurrentHashMap<String, MutableSet<HttpURLConnection>>()
+
+    private fun registerConn(taskId: String?, conn: HttpURLConnection): HttpURLConnection {
+        if (taskId != null) {
+            val set = activeConns.getOrPut(taskId) {
+                java.util.Collections.synchronizedSet(mutableSetOf())
+            }
+            set += conn
+        }
+        return conn
+    }
+
+    private fun unregisterConn(taskId: String?, conn: HttpURLConnection) {
+        if (taskId != null) activeConns[taskId]?.remove(conn)
+    }
+
+    /** 断开这个任务所有正在进行的网络连接（暂停/删除时调用）。 */
+    fun cancelConnections(taskId: String) {
+        val conns = activeConns[taskId]?.toList() ?: return
+        conns.forEach { runCatching { it.disconnect() } }
+    }
+
     /** 打开连接并手动跟随跳转（最多 5 次），返回最终连接（还没读 body）。 */
     private fun connect(
         url: String,
         referer: String? = null,
         cookie: String? = null,
         rangeFrom: Long = 0,
+        taskId: String? = null,
     ): HttpURLConnection {
         var current = url
         repeat(6) {
-            val conn = open(current, referer, cookie, rangeFrom)
+            val conn = registerConn(taskId, open(current, referer, cookie, rangeFrom))
             val code = conn.responseCode
             if (code in intArrayOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")
+                unregisterConn(taskId, conn)
                 conn.disconnect()
                 if (location.isNullOrBlank()) throw IOException("服务器跳转地址为空（HTTP $code）")
                 current = Parsers.resolveUrl(current, location).ifBlank { location }
@@ -123,17 +143,29 @@ object Engine {
     }
 
     private fun fetchText(task: DownloadTask, url: String, referer: String?): String {
-        val conn = connect(url, referer, task.cookie.ifBlank { null })
-        val code = conn.responseCode
-        if (code !in 200..299) throw IllegalStateException("打开页面失败（HTTP $code）")
-        return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val conn = connect(url, referer, task.cookie.ifBlank { null }, taskId = task.id)
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("打开页面失败（HTTP $code）")
+            }
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            unregisterConn(task.id, conn)
+            runCatching { conn.disconnect() }
+        }
     }
 
     private fun fetchBytes(task: DownloadTask, url: String, referer: String?): ByteArray {
-        val conn = connect(url, referer, task.cookie.ifBlank { null })
-        val code = conn.responseCode
-        if (code !in 200..299) throw IllegalStateException("下载失败（HTTP $code）")
-        return conn.inputStream.use { it.readBytes() }
+        val conn = connect(url, referer, task.cookie.ifBlank { null }, taskId = task.id)
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("下载失败（HTTP $code）")
+            return conn.inputStream.use { it.readBytes() }
+        } finally {
+            unregisterConn(task.id, conn)
+            runCatching { conn.disconnect() }
+        }
     }
 
     /** 下媒体文件时用的来源页：任务自带 referer 优先，其次页面链接。 */
@@ -162,6 +194,9 @@ object Engine {
     }
 
     private fun report(task: DownloadTask, onProgress: (DownloadTask) -> Unit) {
+        // 上报进度前先看用户有没有点暂停/删除，点了就立刻停，
+        // 不等下一个分片/下一段数据下完
+        checkState(task)
         TaskStore.update(task)
         onProgress(task)
     }
@@ -492,29 +527,33 @@ object Engine {
         var serverMime = ""
         var lastError: Exception? = null
         for (attempt in 1..3) {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = connect(
+                checkState(task)
+                val connection = connect(
                     url, mediaReferer(task), task.cookie.ifBlank { null }, existing,
+                    taskId = task.id,
                 )
-                val code = conn.responseCode
+                conn = connection
+                val code = connection.responseCode
                 if (code == 416 && existing > 0) break // 已下完
                 if (code !in 200..299) throw IllegalStateException("下载失败（HTTP $code）")
                 if (serverFileName.isBlank()) {
                     serverFileName = Parsers.contentDispositionFileName(
-                        conn.getHeaderField("Content-Disposition"),
+                        connection.getHeaderField("Content-Disposition"),
                     )
                 }
                 if (serverMime.isBlank()) {
-                    serverMime = conn.contentType?.substringBefore(';')?.trim() ?: ""
+                    serverMime = connection.contentType?.substringBefore(';')?.trim() ?: ""
                 }
                 val append = code == 206 && existing > 0
                 if (!append) existing = 0
-                val total = conn.contentLengthLong.let { if (it > 0) it + existing else 0L }
+                val total = connection.contentLengthLong.let { if (it > 0) it + existing else 0L }
                 task.totalBytes = total
                 var downloaded = existing
                 var lastReportAt = System.currentTimeMillis()
                 var lastBytes = downloaded
-                conn.inputStream.use { input ->
+                connection.inputStream.use { input ->
                     FileOutputStream(part, append).use { out ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
@@ -552,6 +591,11 @@ object Engine {
                 lastError = e
                 existing = if (part.exists()) part.length() else 0L
                 if (attempt < 3) Thread.sleep(1500L * attempt)
+            } finally {
+                conn?.let {
+                    unregisterConn(task.id, it)
+                    runCatching { it.disconnect() }
+                }
             }
         }
         if (lastError != null) throw IllegalStateException("下载失败：${lastError.message}")
@@ -682,7 +726,8 @@ object Engine {
             "image" -> VaultKind.IMAGE
             else -> VaultKind.FILE
         }
-        if (Vault.unlocked.value) {
+        // 锁着也能直接加密存入（公钥包裹），不用等解锁
+        run {
             val result = kotlinx.coroutines.runBlocking {
                 Vault.importItem(
                     context,
@@ -701,7 +746,7 @@ object Engine {
             }
             if (result is VaultImportResult.Success) {
                 task.savedUri = Vault.playbackUri(result.entry).toString()
-                task.error = "已存入隐私空间"
+                task.error = ""
                 return
             }
             // 存入没成功但临时成品还在：退到待存入区，解锁后自动重试，不丢文件

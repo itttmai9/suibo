@@ -37,6 +37,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -110,7 +111,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -122,9 +122,6 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.effect.Brightness
-import androidx.media3.effect.Contrast
-import androidx.media3.effect.HslAdjustment
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -138,7 +135,6 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
-import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleDelayMilliseconds
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -416,48 +412,47 @@ private class PlayerMediaSourceFactory(
 private fun ffmpegAvailable(): Boolean =
     runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
 
-/** 带音频延迟/音量增强处理器的 AudioSink（硬解软解共用）。 */
+/**
+ * AudioSink（硬解软解共用）。v1.4.0 起不再挂音频延迟/音量增强处理器，
+ * 增益固定 1.0、延迟固定 0，旧设置值不生效。
+ * 离线/直通输出仍关掉：均衡器要走 PCM 才生效，也保持原有音频通路不变。
+ */
 private fun playerAudioSink(
     context: Context,
-    processor: DelayGainAudioProcessor,
     enableFloatOutput: Boolean,
     enableAudioTrackPlaybackParams: Boolean,
 ): AudioSink =
     DefaultAudioSink.Builder(context)
-        .setAudioProcessors(arrayOf(processor))
         .setEnableFloatOutput(enableFloatOutput)
         .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-        // 关掉离线/直通输出，保证延迟和增益处理一定经过 PCM
         .setAudioOffloadSupportProvider { _, _ ->
             androidx.media3.exoplayer.audio.AudioOffloadSupport.DEFAULT_UNSUPPORTED
         }
         .build()
 
-/** FFmpeg 渲染器工厂 + 我们的音频处理。 */
+/** FFmpeg 渲染器工厂。 */
 private class PlayerRenderersFactory(
     context: Context,
-    private val processor: DelayGainAudioProcessor,
 ) : NextRenderersFactory(context) {
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
     ): AudioSink = playerAudioSink(
-        context, processor, enableFloatOutput, enableAudioTrackPlaybackParams
+        context, enableFloatOutput, enableAudioTrackPlaybackParams
     )
 }
 
-/** 降级工厂（FFmpeg 不可用时）：系统解码 + 我们的音频处理。 */
+/** 降级工厂（FFmpeg 不可用时）：系统解码。 */
 private class FallbackRenderersFactory(
     context: Context,
-    private val processor: DelayGainAudioProcessor,
 ) : DefaultRenderersFactory(context) {
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
     ): AudioSink = playerAudioSink(
-        context, processor, enableFloatOutput, enableAudioTrackPlaybackParams
+        context, enableFloatOutput, enableAudioTrackPlaybackParams
     )
 }
 
@@ -604,9 +599,9 @@ fun PlayerScreen(
             PerVideoSetting()
         }
     }
-    var speed by remember(request) {
-        mutableFloatStateOf(startPerVideo.speed ?: settings.defaultSpeed)
-    }
+    // 打开视频默认 1.0 倍速（默认倍速设置已删，每视频记的旧倍速也不恢复）；
+    // 播放中手动调的倍速只在本次播放里有效
+    var speed by remember(request) { mutableFloatStateOf(1.0f) }
     var loopMode by remember { mutableStateOf(LoopMode.OFF) }
     var aspectMode by remember(request) {
         mutableStateOf(startPerVideo.aspect ?: AspectMode.FIT)
@@ -647,10 +642,8 @@ fun PlayerScreen(
     var showMoreDialog by remember { mutableStateOf(false) }
     var showTracksDialog by remember { mutableStateOf(false) }
     var showAbBookmarkDialog by remember { mutableStateOf(false) }
-    var showFilterDialog by remember { mutableStateOf(false) }
     var showEqDialog by remember { mutableStateOf(false) }
     var showNetworkDialog by remember { mutableStateOf(false) }
-    var showBoostDialog by remember { mutableStateOf(false) }
     var showDecoderDialog by remember { mutableStateOf(false) }
     var showOrientationDialog by remember { mutableStateOf(false) }
     var showCastDialog by remember { mutableStateOf(false) }
@@ -717,17 +710,18 @@ fun PlayerScreen(
         onExpectExternalUi(value)
     }
 
+    /** 普通视频读 Store；隐私空间只读加密清单里的位置/时长。 */
+    fun savedProgressFor(item: VideoItem): Pair<Long, Long>? =
+        if (item.id.startsWith("vault:")) {
+            Vault.progressForEntry(item.id.removePrefix("vault:"))
+        } else {
+            store.progress[item.id]?.let { it.positionMs to it.durationMs }
+        }
+
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
 
-    // 音频延迟/增益处理器（硬解软解共用同一个 AudioSink）
-    val audioProcessor = remember(request) {
-        DelayGainAudioProcessor().apply {
-            delayMs = settings.audioDelayMs
-            gain = gainForBoostPct(settings.volumeBoostPct)
-        }
-    }
     val ffmpegOk = remember(request) { ffmpegAvailable() }
     val subtitleFinder = remember(request) { SubtitleFinder() }
     val decoderManager = remember(request) {
@@ -749,11 +743,11 @@ fun PlayerScreen(
 
     val player = remember(request) {
         val renderersFactory = if (decoderManager != null) {
-            PlayerRenderersFactory(context, audioProcessor)
+            PlayerRenderersFactory(context)
                 .setDecoderManager(decoderManager)
         } else {
             // FFmpeg 不可用（截图测试/特殊设备）：纯系统解码 + 解码器回退
-            FallbackRenderersFactory(context, audioProcessor).apply {
+            FallbackRenderersFactory(context).apply {
                 setEnableDecoderFallback(true)
                 setExtensionRendererMode(
                     DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
@@ -815,16 +809,13 @@ fun PlayerScreen(
                 trackSelectionParameters = trackSelectionParameters.buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !settings.subtitleEnabled)
                     .build()
-                // 字幕延迟（nextlib 的 OffsetRenderer，FFmpeg/普通字幕都生效）
-                runCatching {
-                    subtitleDelayMilliseconds = settings.subtitleDelayMs.toLong()
-                }
-                // 续播
+                // 字幕延迟已删，固定 0（播放器默认值），旧设置不生效
+                // 续播：隐私空间读加密清单里的进度，普通视频读普通记录。
                 val startItem = request.queue.getOrNull(request.index)
                 if (startItem != null && settings.rememberProgress) {
-                    val record = store.progress[startItem.id]
-                    if (record != null) {
-                        val resume = resumePosition(record.positionMs, record.durationMs)
+                    val saved = savedProgressFor(startItem)
+                    if (saved != null) {
+                        val resume = resumePosition(saved.first, saved.second)
                         if (resume > 0) seekTo(request.index, resume)
                     }
                 }
@@ -847,10 +838,24 @@ fun PlayerScreen(
     val currentItem = overrideItem ?: request.queue.getOrNull(currentIndex)
     val isNetwork = currentItem?.let { isNetworkUrl(it.uriString) } == true
 
-    fun saveCurrentProgress() {
+    fun saveCurrentProgress(forcePersist: Boolean = false) {
         val item = overrideItem
             ?: request.queue.getOrNull(player.currentMediaItemIndex) ?: return
-        store.saveProgress(item, player.currentPosition, player.duration.coerceAtLeast(0L))
+        val position = player.currentPosition
+        val duration = player.duration.coerceAtLeast(0L)
+        if (item.id.startsWith("vault:")) {
+            if (store.settings.rememberProgress) {
+                Vault.updatePlaybackProgress(
+                    context = context,
+                    entryId = item.id.removePrefix("vault:"),
+                    positionMs = position,
+                    durationMs = if (duration > 0) duration else item.durationMs,
+                    forcePersist = forcePersist,
+                )
+            }
+        } else {
+            store.saveProgress(item, position, duration)
+        }
     }
 
     fun savePerVideo(item: VideoItem?) {
@@ -869,10 +874,7 @@ fun PlayerScreen(
     fun restorePerVideo(item: VideoItem?) {
         if (item == null || !store.settings.rememberPerVideo) return
         val saved = PerVideoStore.load(context, item.id)
-        saved.speed?.let {
-            speed = it
-            player.setPlaybackSpeed(it)
-        }
+        // 倍速不恢复：打开/切到视频都保持当前倍速，新打开播放页是 1.0
         saved.aspect?.let { aspectMode = it }
         saved.brightness?.let { b ->
             currentBrightness = b
@@ -1070,7 +1072,7 @@ fun PlayerScreen(
                 }
                 if (state == Player.STATE_READY) onStartSuccess(firstFrame = false)
                 if (state == Player.STATE_ENDED) {
-                    saveCurrentProgress()
+                    saveCurrentProgress(forcePersist = true)
                     isPlaying = false
                     controlsVisible = true
                 }
@@ -1150,9 +1152,9 @@ fun PlayerScreen(
                     if (item != null && settings.rememberProgress &&
                         reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
                     ) {
-                        val record = store.progress[item.id]
-                        if (record != null) {
-                            val resume = resumePosition(record.positionMs, record.durationMs)
+                        val saved = savedProgressFor(item)
+                        if (saved != null) {
+                            val resume = resumePosition(saved.first, saved.second)
                             if (resume > 0) player.seekTo(resume)
                         }
                     }
@@ -1268,51 +1270,9 @@ fun PlayerScreen(
             loopMode == LoopMode.OFF && !settings.autoNext
     }
 
-    // 音频延迟 / 音量增强 / 字幕延迟：设置变化立刻生效
-    LaunchedEffect(settings.audioDelayMs) {
-        audioProcessor.delayMs = settings.audioDelayMs
-    }
-    LaunchedEffect(settings.volumeBoostPct) {
-        audioProcessor.gain = gainForBoostPct(settings.volumeBoostPct)
-    }
-    LaunchedEffect(settings.subtitleDelayMs) {
-        runCatching {
-            player.subtitleDelayMilliseconds = settings.subtitleDelayMs.toLong()
-        }
-    }
-
-    // 画质滤镜（media3-effect GL 链；全 0 时不挂，零开销零风险）
-    LaunchedEffect(
-        settings.filterBrightness,
-        settings.filterContrast,
-        settings.filterSaturation,
-    ) {
-        val values = FilterValues(
-            settings.filterBrightness,
-            settings.filterContrast,
-            settings.filterSaturation,
-        )
-        runCatching {
-            if (values.isNeutral) {
-                player.setVideoEffects(emptyList())
-            } else {
-                val effects = mutableListOf<Effect>()
-                if (values.brightness != 0) {
-                    effects += Brightness(brightnessEffectValue(values.brightness))
-                }
-                if (values.contrast != 0) {
-                    effects += Contrast(contrastEffectValue(values.contrast))
-                }
-                if (values.saturation != 0) {
-                    effects += HslAdjustment.Builder()
-                        .adjustSaturation(saturationEffectValue(values.saturation))
-                        .build()
-                }
-                player.setVideoEffects(effects)
-            }
-        }.onFailure {
-            CrashLog.appendNote(context, "画质滤镜应用失败：$it")
-        }
+    // 画质滤镜已删：明确不挂任何视频滤镜，旧设置值不残留生效
+    LaunchedEffect(player) {
+        runCatching { player.setVideoEffects(emptyList()) }
     }
 
     // 解码方式设置变化（在播放页改了立刻生效）。
@@ -1613,7 +1573,7 @@ fun PlayerScreen(
     // 离开播放页：存进度、释放播放器
     DisposableEffect(player) {
         onDispose {
-            saveCurrentProgress()
+            saveCurrentProgress(forcePersist = true)
             savePerVideo(
                 overrideItem ?: request.queue
                     .getOrNull(player.currentMediaItemIndex)
@@ -1675,7 +1635,7 @@ fun PlayerScreen(
                         }
                         !externalUi -> {
                             player.pause()
-                            saveCurrentProgress()
+                            saveCurrentProgress(forcePersist = true)
                         }
                     }
                 }
@@ -1828,15 +1788,15 @@ fun PlayerScreen(
 
     fun exitPlayer() {
         exiting = true
-        saveCurrentProgress()
+        saveCurrentProgress(forcePersist = true)
         savePerVideo(currentItem)
         onExit()
     }
 
     val anyMenuOpen = showSpeedDialog || showCustomSpeed || showTimerDialog ||
         showCustomTimer || showSubtitleDialog || showMoreDialog ||
-        showTracksDialog || showAbBookmarkDialog || showFilterDialog ||
-        showEqDialog || showNetworkDialog || showBoostDialog ||
+        showTracksDialog || showAbBookmarkDialog ||
+        showEqDialog || showNetworkDialog ||
         showDecoderDialog || showOrientationDialog || showCastDialog ||
         showExtractDialog || renameTarget != null
 
@@ -1849,10 +1809,8 @@ fun PlayerScreen(
         showMoreDialog = false
         showTracksDialog = false
         showAbBookmarkDialog = false
-        showFilterDialog = false
         showEqDialog = false
         showNetworkDialog = false
-        showBoostDialog = false
         showDecoderDialog = false
         showOrientationDialog = false
         showCastDialog = false
@@ -2283,7 +2241,7 @@ fun PlayerScreen(
                 onPlayPause = {
                     if (player.isPlaying) {
                         player.pause()
-                        saveCurrentProgress()
+                        saveCurrentProgress(forcePersist = true)
                     } else {
                         if (player.playbackState == Player.STATE_ENDED) {
                             player.seekTo(0L)
@@ -2481,20 +2439,6 @@ fun PlayerScreen(
                         )
                         SubtitleStyleControls(store)
                         Spacer(Modifier.height(8.dp))
-                        DelayPicker(
-                            title = "字幕延迟",
-                            kind = "字幕",
-                            valueMs = settings.subtitleDelayMs,
-                            presets = SUBTITLE_DELAY_PRESETS,
-                            onChange = { ms ->
-                                store.updateSettings {
-                                    it.copy(
-                                        subtitleDelayMs = clampSubtitleDelayMs(ms)
-                                    )
-                                }
-                            },
-                        )
-                        Spacer(Modifier.height(8.dp))
                         TextButton(onClick = {
                             showSubtitleDialog = false
                             showTracksDialog = true
@@ -2527,13 +2471,6 @@ fun PlayerScreen(
         }
         // ---- 更多菜单 ----
         if (showMoreDialog) {
-            val filterName = filterPresetName(
-                FilterValues(
-                    settings.filterBrightness,
-                    settings.filterContrast,
-                    settings.filterSaturation,
-                )
-            ) ?: "自定义"
             val moreItems = mutableListOf<Triple<String, String, () -> Unit>>(
                 Triple("音轨与字幕", "") {
                     showMoreDialog = false
@@ -2609,17 +2546,9 @@ fun PlayerScreen(
                     showMoreDialog = false
                     showAbBookmarkDialog = true
                 },
-                Triple("画质滤镜", filterName) {
-                    showMoreDialog = false
-                    showFilterDialog = true
-                },
                 Triple("均衡器", "") {
                     showMoreDialog = false
                     showEqDialog = true
-                },
-                Triple("音量增强", "${settings.volumeBoostPct}%") {
-                    showMoreDialog = false
-                    showBoostDialog = true
                 },
                 Triple(
                     "解码方式",
@@ -2717,7 +2646,7 @@ fun PlayerScreen(
             )
         }
 
-        // ---- 音轨 / 字幕轨 / 延迟 ----
+        // ---- 音轨 / 字幕轨 ----
         if (showTracksDialog) {
             // tracksVersion 变化（轨道变化）时重新读取轨道列表
             val tracksSnapshot = tracksVersion
@@ -2778,18 +2707,6 @@ fun PlayerScreen(
                                 indicator = Indicator.Text("已切换音轨")
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
-                        DelayPicker(
-                            title = "音频延迟",
-                            kind = "声音",
-                            valueMs = settings.audioDelayMs,
-                            presets = AUDIO_DELAY_PRESETS,
-                            onChange = { ms ->
-                                store.updateSettings {
-                                    it.copy(audioDelayMs = clampAudioDelayMs(ms))
-                                }
-                            },
-                        )
                         Spacer(Modifier.height(14.dp))
                         Text(
                             "字幕轨",
@@ -2841,20 +2758,6 @@ fun PlayerScreen(
                                 }
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
-                        DelayPicker(
-                            title = "字幕延迟",
-                            kind = "字幕",
-                            valueMs = settings.subtitleDelayMs,
-                            presets = SUBTITLE_DELAY_PRESETS,
-                            onChange = { ms ->
-                                store.updateSettings {
-                                    it.copy(
-                                        subtitleDelayMs = clampSubtitleDelayMs(ms)
-                                    )
-                                }
-                            },
-                        )
                     }
                 },
                 confirmButton = {},
@@ -3020,38 +2923,6 @@ fun PlayerScreen(
                 dismissButton = {
                     TextButton(onClick = { renameTarget = null }) {
                         Text("取消")
-                    }
-                },
-            )
-        }
-
-        if (showFilterDialog) {
-            AlertDialog(
-                onDismissRequest = { showFilterDialog = false },
-                title = { Text("画质滤镜") },
-                text = {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        FilterControls(store)
-                    }
-                },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = { showFilterDialog = false }) {
-                        Text("关闭")
-                    }
-                },
-            )
-        }
-
-        if (showBoostDialog) {
-            AlertDialog(
-                onDismissRequest = { showBoostDialog = false },
-                title = { Text("音量增强") },
-                text = { VolumeBoostControls(store) },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = { showBoostDialog = false }) {
-                        Text("关闭")
                     }
                 },
             )
@@ -3291,9 +3162,9 @@ fun ChoiceDialog(
 
 /**
  * 播放控制层（纯界面，截图检查也用它）。
- * 默认只露常用：播放暂停/进度/倍速/方向锁定/静音/菜单；
- * 不常用的（音轨/字幕/AB/书签/滤镜/均衡器/投屏/截图/提取音频等）
- * 全收进「菜单」。锁定时只显示解锁按钮。
+ * 默认只露常用：播放暂停/进度/倍速/方向锁定/静音；
+ * 不常用的（音轨/字幕/AB/书签/均衡器/投屏/截图/提取音频等）
+ * 全收进右上角「菜单」（底栏不再放第二个菜单按钮）。锁定时只显示解锁按钮。
  */
 @Composable
 fun PlayerControlsOverlay(
@@ -3437,7 +3308,8 @@ fun PlayerControlsOverlay(
                     modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        // 已播段只留一小段不刺眼的柔蓝，其余控件都是暗色半透明
+                        activeTrackColor = Color(0xFF7FA8D9),
                         inactiveTrackColor = Color.White.copy(alpha = 0.35f),
                     ),
                 )
@@ -3472,16 +3344,6 @@ fun PlayerControlsOverlay(
                     onClick = onRotate,
                 )
             }
-            val moreButton: @Composable () -> Unit = {
-                if (onMoreClick != null) {
-                    PlayerPill(
-                        text = "菜单",
-                        icon = AppIcons.MoreVert,
-                        highlighted = false,
-                        onClick = onMoreClick,
-                    )
-                }
-            }
             val transportButtons: @Composable () -> Unit = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
@@ -3514,8 +3376,10 @@ fun PlayerControlsOverlay(
                                 indication = null,
                             ) { onPlayPause() },
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
+                        // 暗色半透明 + 白图标，和其他控件统一，不再是刺眼的蓝圆块
+                        color = Color.Black.copy(alpha = 0.55f),
                         contentColor = Color.White,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -3552,7 +3416,6 @@ fun PlayerControlsOverlay(
                         ) {
                             speedButton()
                             orientationButton()
-                            moreButton()
                         }
                     }
                 } else {
@@ -3574,8 +3437,6 @@ fun PlayerControlsOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             orientationButton()
-                            Spacer(Modifier.weight(1f))
-                            moreButton()
                         }
                     }
                 }
@@ -3611,12 +3472,18 @@ private fun PlayerPill(
                 onClick()
             },
         shape = RoundedCornerShape(22.dp),
+        // 高亮也用暗色半透明（比普通状态亮一档 + 白边），不用蓝底
         color = if (highlighted) {
-            MaterialTheme.colorScheme.primary
+            Color.White.copy(alpha = 0.38f)
         } else {
             Color.White.copy(alpha = 0.18f)
         },
         contentColor = Color.White,
+        border = if (highlighted) {
+            BorderStroke(1.dp, Color.White.copy(alpha = 0.45f))
+        } else {
+            null
+        },
     ) {
         Row(
             Modifier.padding(horizontal = 14.dp),
@@ -3642,3 +3509,4 @@ private fun PlayerPill(
 
 @Suppress("unused")
 private fun unusedOffset(o: Offset) = o
+

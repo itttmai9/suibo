@@ -112,7 +112,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * 音乐页：本地音乐库（歌曲/专辑/歌手/文件夹/歌单/收藏/最近）、搜索排序、
- * 迷你播放条 + 全屏播放页（封面/歌词/队列/均衡器/倍速/定时关闭）。
+ * 迷你播放条 + 全屏播放页（封面/歌词/队列/均衡器/定时关闭）。
  * 真实播放走 MusicEngine（MusicService.kt）；demo=true 时用假数据假播放渲染真实界面，
  * 不申请权限、不起服务。
  */
@@ -273,7 +273,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     var demoPositionMs by remember { mutableLongStateOf(65_000L) }
     var demoShuffle by remember { mutableStateOf(false) }
     var demoLoop by remember { mutableStateOf(LoopMode.LIST) }
-    var demoSpeed by remember { mutableStateOf(1.0f) }
     var demoSleepDeadlineMs by remember { mutableLongStateOf(0L) }
     var demoSleepAfterCurrent by remember { mutableStateOf(false) }
     var demoPlaylists by remember { mutableStateOf(demoPlaylists()) }
@@ -292,7 +291,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
         while (true) {
             delay(500)
             val song = demoQueue.getOrNull(demoIndex) ?: break
-            demoPositionMs += (500 * demoSpeed).toLong()
+            demoPositionMs += 500L
             if (demoSleepDeadlineMs > 0 && System.currentTimeMillis() >= demoSleepDeadlineMs) {
                 demoSleepDeadlineMs = 0L
                 demoPlaying = false
@@ -330,7 +329,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     val queueIndex = if (demo) demoIndex else MusicEngine.currentIndex
     val shuffleOn = if (demo) demoShuffle else MusicEngine.shuffle
     val loopMode = if (demo) demoLoop else MusicEngine.loopMode
-    val speed = if (demo) demoSpeed else MusicEngine.speed
     val sleepDeadlineMs = if (demo) demoSleepDeadlineMs else MusicEngine.sleepDeadlineMs
     val sleepAfterCurrent = if (demo) demoSleepAfterCurrent else MusicEngine.sleepAfterCurrent
 
@@ -422,7 +420,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     var playerOpen by remember { mutableStateOf(false) }
     var queueSheetOpen by remember { mutableStateOf(false) }
     var eqSheetOpen by remember { mutableStateOf(false) }
-    var speedDialogOpen by remember { mutableStateOf(false) }
     var sleepDialogOpen by remember { mutableStateOf(false) }
     var addToPlaylistSong by remember { mutableStateOf<SongItem?>(null) }
     var createPlaylistForSong by remember { mutableStateOf<SongItem?>(null) }
@@ -1019,7 +1016,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                 isFavorite = nowSong.id in favoriteIds,
                 shuffle = shuffleOn,
                 loopMode = loopMode,
-                speed = speed,
                 sleepDeadlineMs = sleepDeadlineMs,
                 sleepAfterCurrent = sleepAfterCurrent,
                 onClose = { playerOpen = false },
@@ -1043,7 +1039,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                         }
                     } else MusicEngine.cycleLoopMode(context)
                 },
-                onOpenSpeed = { speedDialogOpen = true },
                 onOpenSleep = { sleepDialogOpen = true },
                 onOpenEq = { eqSheetOpen = true },
                 onOpenQueue = { queueSheetOpen = true },
@@ -1144,25 +1139,6 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                 onDismiss = { eqSheetOpen = false },
             )
         }
-    }
-
-    if (speedDialogOpen) {
-        SpeedDialog(
-            speed = speed,
-            onSelect = { value ->
-                if (demo) {
-                    demoSpeed = value
-                } else {
-                    MusicEngine.setSpeed(context, value)
-                    if (value !in SPEED_STEPS) {
-                        MusicPrefs.prefs(context).edit()
-                            .putFloat(MusicPrefs.KEY_CUSTOM_SPEED, value).apply()
-                    }
-                }
-                speedDialogOpen = false
-            },
-            onDismiss = { speedDialogOpen = false },
-        )
     }
 
     if (sleepDialogOpen) {
@@ -1955,7 +1931,6 @@ private fun FullPlayer(
     isFavorite: Boolean,
     shuffle: Boolean,
     loopMode: LoopMode,
-    speed: Float,
     sleepDeadlineMs: Long,
     sleepAfterCurrent: Boolean,
     onClose: () -> Unit,
@@ -1966,7 +1941,6 @@ private fun FullPlayer(
     onToggleFavorite: () -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleLoop: () -> Unit,
-    onOpenSpeed: () -> Unit,
     onOpenSleep: () -> Unit,
     onOpenEq: () -> Unit,
     onOpenQueue: () -> Unit,
@@ -2212,21 +2186,6 @@ private fun FullPlayer(
             Modifier.fillMaxWidth().padding(bottom = 18.dp),
             horizontalArrangement = Arrangement.SpaceAround,
         ) {
-            PlayerLabelButton(
-                label = formatSpeed(speed),
-                description = "播放速度",
-                onClick = onOpenSpeed,
-            ) {
-                Text(
-                    formatSpeed(speed),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (speed != 1.0f) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
             PlayerLabelButton(
                 label = sleepLabel,
                 description = "定时关闭",
@@ -2616,82 +2575,6 @@ private fun EqualizerSheet(
 // ---- 小对话框 ----
 
 @Composable
-private fun SpeedDialog(
-    speed: Float,
-    onSelect: (Float) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("播放速度") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SPEED_STEPS.forEach { step ->
-                        AppChip(
-                            selected = step == speed,
-                            onClick = { onSelect(step) },
-                            label = formatSpeed(step),
-                        )
-                    }
-                }
-                CustomSpeedInput(currentSpeed = speed, onApply = onSelect)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
-/**
- * 自己填倍速：填 0.5 到 3 之间的数字（比如 1.3），点确定生效。
- * 播放页弹窗和设置里共用；设置里点「自定义」才展开。
- */
-@Composable
-private fun CustomSpeedInput(
-    currentSpeed: Float,
-    onApply: (Float) -> Unit,
-) {
-    var text by remember(currentSpeed) {
-        mutableStateOf(formatSpeed(currentSpeed).removeSuffix("x"))
-    }
-    val parsed = parseCustomSpeed(text)
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                modifier = Modifier.width(110.dp),
-                placeholder = { Text("比如 1.3") },
-                suffix = { Text("倍") },
-                singleLine = true,
-                isError = text.isNotBlank() && parsed == null,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                shape = RoundedCornerShape(12.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = { parsed?.let(onApply) },
-                enabled = parsed != null,
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-            ) { Text("确定") }
-        }
-        if (text.isNotBlank() && parsed == null) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "填 0.5 到 3 之间的数字，比如 1.3",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-    }
-}
-
-@Composable
 private fun SleepDialog(
     deadlineMs: Long,
     afterCurrent: Boolean,
@@ -2921,7 +2804,6 @@ fun MusicSettingsGroup() {
         )
     }
     var sleepDialogOpen by remember { mutableStateOf(false) }
-    var customSpeedOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
 
     remember {
@@ -2949,51 +2831,6 @@ fun MusicSettingsGroup() {
                         onClick = { MusicEngine.setLoopMode(context, mode) },
                         label = label,
                     )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            MusicLabelRow("播放速度") {
-                // 默认只露最常用的几档，其余档位和任意数字都在「自定义」里填
-                val commonSpeeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                commonSpeeds.forEach { step ->
-                    AppChip(
-                        selected = MusicEngine.speed == step && !customSpeedOpen,
-                        onClick = {
-                            customSpeedOpen = false
-                            MusicEngine.setSpeed(context, step)
-                        },
-                        label = formatSpeed(step),
-                    )
-                }
-                AppChip(
-                    selected = customSpeedOpen || MusicEngine.speed !in commonSpeeds,
-                    onClick = { customSpeedOpen = !customSpeedOpen },
-                    label = if (MusicEngine.speed in commonSpeeds) {
-                        "自定义"
-                    } else {
-                        "自定义 ${formatSpeed(MusicEngine.speed)}"
-                    },
-                )
-            }
-            if (customSpeedOpen) {
-                Spacer(Modifier.height(6.dp))
-                Row {
-                    Spacer(Modifier.width(82.dp))
-                    Box(Modifier.weight(1f)) {
-                        CustomSpeedInput(currentSpeed = MusicEngine.speed) { value ->
-                            MusicEngine.setSpeed(context, value)
-                            if (value !in SPEED_STEPS) {
-                                MusicPrefs.prefs(context).edit()
-                                    .putFloat(MusicPrefs.KEY_CUSTOM_SPEED, value).apply()
-                            }
-                            customSpeedOpen = false
-                            Toast.makeText(
-                                context,
-                                "播放速度已改成 ${formatSpeed(value)}",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    }
                 }
             }
         }

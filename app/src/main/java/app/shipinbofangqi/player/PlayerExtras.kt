@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -54,24 +53,22 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.C
-import androidx.media3.common.audio.AudioProcessor
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.log10
-import kotlin.math.tanh
 
 /**
  * 播放器增强模块（v1.2.0）：纯逻辑 + 音频处理 + 设置组 UI + 网络播放入口。
  *
- * 纯逻辑部分（解码兜底决策、AB 循环、书签、每视频设置、延迟/滤镜换算、
- * 轨道命名、网络地址校验）不依赖 Android，PlayerLogicTest 直接覆盖。
+ * 纯逻辑部分（解码兜底决策、AB 循环、书签、每视频设置、轨道命名、
+ * 网络地址校验）不依赖 Android，PlayerLogicTest 直接覆盖。
+ * v1.4.0 起音量增强/音频延迟/字幕延迟/画质滤镜已删：不再有入口，
+ * 也不再挂到播放器上（增益 1.0、延迟 0、不挂滤镜）；下面保留的
+ * 延迟/增益/滤镜换算纯函数只供已有测试引用，界面和播放都不用它。
  */
 
 // ---------------------------------------------------------------------------
@@ -382,7 +379,7 @@ object PerVideoStore {
 }
 
 // ---------------------------------------------------------------------------
-// 延迟 / 音量增强 / 滤镜换算
+// 延迟 / 音量增强 / 滤镜换算（已停用，仅保留纯函数供测试）
 // ---------------------------------------------------------------------------
 
 val AUDIO_DELAY_PRESETS = listOf(-500, -200, -100, 0, 100, 200, 500)
@@ -582,304 +579,6 @@ val SUBTITLE_COLOR_PRESETS: List<Pair<String, Long>> = listOf(
     "绿色" to 0xFF69F0AEL,
     "橙色" to 0xFFFFB74DL,
 )
-
-// ---------------------------------------------------------------------------
-// 音频延迟 + 音量增强（真生效的音频处理）
-// ---------------------------------------------------------------------------
-
-/**
- * 插在解码器和扬声器之间的音频处理器，同时做两件事：
- *
- * 1. 音频延迟：内部维护一个环形缓冲。延迟为正时先塞入等长静音，
- *    声音整体晚出来；为负时丢掉开头等长音频，声音整体早出来。
- *    播放中改延迟会即时插入/丢弃差值，不用重新加载。
- * 2. 音量增强：PCM 采样乘增益（最高 2 倍），超过 0.85 的部分软削波，
- *    尽量少破音。player.volume 最高只能到 1，所以必须在这里做。
- *
- * 硬解（MediaCodec）和 FFmpeg 软解的音频都经过同一个 AudioSink，
- * 所以两种解码下都生效。编码直通（passthrough/离线输出）时 PCM
- * 不经过这里——播放器已关掉离线输出，手机扬声器/耳机走 PCM，没问题。
- */
-class DelayGainAudioProcessor : AudioProcessor {
-
-    @Volatile
-    var delayMs: Int = 0
-        set(value) {
-            val v = clampAudioDelayMs(value)
-            if (field != v) {
-                pendingAdjustMs += v - field
-                field = v
-            }
-        }
-
-    @Volatile
-    var gain: Float = 1f
-        set(value) {
-            field = value.coerceIn(0.1f, 2.0f)
-        }
-
-    @Volatile
-    private var pendingAdjustMs: Int = 0
-
-    private var inputFormat: AudioProcessor.AudioFormat = AudioProcessor.AudioFormat.NOT_SET
-    private var passthrough = false
-    private var outputBuffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
-    private var inputEnded = false
-
-    // 环形缓冲（字节）
-    private var ring = ByteArray(0)
-    private var ringRead = 0
-    private var ringWrite = 0
-    private var ringSize = 0
-    private var skipBytes: Long = 0L
-
-    private val frameSize: Int
-        get() = if (inputFormat == AudioProcessor.AudioFormat.NOT_SET) 0
-        else inputFormat.bytesPerFrame
-
-    private fun delayBytes(): Int {
-        val f = inputFormat
-        if (f == AudioProcessor.AudioFormat.NOT_SET) return 0
-        val frames = (delayMs.toLong() * f.sampleRate / 1000L).toInt()
-        return frames * f.bytesPerFrame
-    }
-
-    private fun msToBytes(ms: Int): Int {
-        val f = inputFormat
-        if (f == AudioProcessor.AudioFormat.NOT_SET) return 0
-        val frames = (ms.toLong() * f.sampleRate / 1000L).toInt()
-        return frames * f.bytesPerFrame
-    }
-
-    override fun configure(
-        inputAudioFormat: AudioProcessor.AudioFormat,
-    ): AudioProcessor.AudioFormat {
-        passthrough = inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
-            inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT &&
-            inputAudioFormat.encoding != C.ENCODING_PCM_32BIT
-        if (inputAudioFormat != inputFormat) {
-            inputFormat = inputAudioFormat
-            resetRing()
-            primeDelay()
-        }
-        return inputAudioFormat
-    }
-
-    // 始终激活：延迟/增益可以在播放中从 0 调到非 0，立刻生效；
-    // 中性值时只是原样拷贝，开销可以忽略。
-    override fun isActive(): Boolean = true
-
-    override fun queueInput(inputBuffer: ByteBuffer) {
-        if (!inputBuffer.hasRemaining()) {
-            outputBuffer = AudioProcessor.EMPTY_BUFFER
-            return
-        }
-        if (passthrough) {
-            val copy = ByteBuffer.allocateDirect(inputBuffer.remaining())
-                .order(ByteOrder.nativeOrder())
-            copy.put(inputBuffer)
-            copy.flip()
-            outputBuffer = copy
-            return
-        }
-        applyPendingAdjust()
-        // 负延迟：丢掉开头等长音频
-        if (skipBytes > 0) {
-            val skip = minOf(skipBytes, inputBuffer.remaining().toLong()).toInt()
-            inputBuffer.position(inputBuffer.position() + skip)
-            skipBytes -= skip
-            if (!inputBuffer.hasRemaining()) {
-                outputBuffer = AudioProcessor.EMPTY_BUFFER
-                return
-            }
-        }
-        val chunk = ByteArray(inputBuffer.remaining())
-        inputBuffer.get(chunk)
-        ringWriteBytes(chunk, 0, chunk.size)
-        produceOutput(drainAll = false)
-    }
-
-    override fun queueEndOfStream() {
-        inputEnded = true
-        if (!passthrough) produceOutput(drainAll = true)
-    }
-
-    override fun getOutput(): ByteBuffer {
-        val out = outputBuffer
-        outputBuffer = AudioProcessor.EMPTY_BUFFER
-        return out
-    }
-
-    override fun isEnded(): Boolean =
-        inputEnded && ringSize == 0 && !outputBuffer.hasRemaining()
-
-    override fun flush() {
-        inputEnded = false
-        outputBuffer = AudioProcessor.EMPTY_BUFFER
-        resetRing()
-        primeDelay()
-    }
-
-    override fun reset() {
-        flush()
-        inputFormat = AudioProcessor.AudioFormat.NOT_SET
-        ring = ByteArray(0)
-    }
-
-    override fun getDurationAfterProcessorApplied(durationUs: Long): Long =
-        (durationUs + delayMs * 1000L).coerceAtLeast(0L)
-
-    // ---- 内部 ----
-
-    private fun resetRing() {
-        ringRead = 0
-        ringWrite = 0
-        ringSize = 0
-        skipBytes = 0L
-        pendingAdjustMs = 0
-    }
-
-    /** 开播/seek 后按当前延迟预置：正延迟塞静音，负延迟准备丢弃。 */
-    private fun primeDelay() {
-        val d = delayBytes()
-        when {
-            d > 0 -> ringWriteSilence(d)
-            d < 0 -> skipBytes = (-d).toLong()
-        }
-    }
-
-    private fun applyPendingAdjust() {
-        val adjustMs = pendingAdjustMs
-        if (adjustMs == 0) return
-        pendingAdjustMs = 0
-        val delta = msToBytes(adjustMs)
-        when {
-            delta > 0 -> ringWriteSilence(delta) // 声音再晚一点
-            delta < 0 -> {
-                var toDrop = -delta
-                val fromRing = minOf(toDrop, ringSize)
-                ringDrop(fromRing)
-                toDrop -= fromRing
-                if (toDrop > 0) skipBytes += toDrop // 声音再早一点
-            }
-        }
-    }
-
-    private fun produceOutput(drainAll: Boolean) {
-        val keep = if (drainAll) 0 else maxOf(0, delayBytes())
-        var outSize = (ringSize - keep).coerceAtLeast(0)
-        val fs = frameSize
-        if (fs > 0) outSize -= outSize % fs
-        if (outSize == 0) {
-            outputBuffer = AudioProcessor.EMPTY_BUFFER
-            return
-        }
-        val bytes = ByteArray(outSize)
-        ringReadBytes(bytes, 0, outSize)
-        if (gain != 1f) applyGain(bytes)
-        outputBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
-    }
-
-    private fun applyGain(bytes: ByteArray) {
-        val g = gain
-        when (inputFormat.encoding) {
-            C.ENCODING_PCM_16BIT -> {
-                var i = 0
-                while (i + 1 < bytes.size) {
-                    val sample = (bytes[i].toInt() and 0xFF) or (bytes[i + 1].toInt() shl 8)
-                    val v = softClip(sample / 32768f * g)
-                    val out = (v * 32767f).toInt().coerceIn(-32768, 32767)
-                    bytes[i] = (out and 0xFF).toByte()
-                    bytes[i + 1] = ((out shr 8) and 0xFF).toByte()
-                    i += 2
-                }
-            }
-            C.ENCODING_PCM_FLOAT -> {
-                val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
-                var i = 0
-                while (i + 3 < bytes.size) {
-                    buffer.putFloat(i, softClip(buffer.getFloat(i) * g))
-                    i += 4
-                }
-            }
-            C.ENCODING_PCM_32BIT -> {
-                val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
-                var i = 0
-                while (i + 3 < bytes.size) {
-                    val v = softClip(buffer.getInt(i) / 2147483648f * g)
-                    buffer.putInt(i, (v * 2147483647f).toLong()
-                        .coerceIn(-2147483648L, 2147483647L).toInt())
-                    i += 4
-                }
-            }
-        }
-    }
-
-    /** 0.85 以下原样，以上用 tanh 平滑压住，减少破音。 */
-    private fun softClip(v: Float): Float {
-        val a = abs(v)
-        if (a <= 0.85f) return v
-        val compressed = 0.85f + 0.15f * tanh((a - 0.85f) / 0.15f)
-        return if (v < 0) -compressed else compressed
-    }
-
-    private fun ensureRingCapacity(extra: Int) {
-        val needed = ringSize + extra
-        if (needed <= ring.size) return
-        var newSize = maxOf(ring.size * 2, 64 * 1024)
-        while (newSize < needed) newSize *= 2
-        val next = ByteArray(newSize)
-        if (ringSize > 0) {
-            val first = minOf(ringSize, ring.size - ringRead)
-            System.arraycopy(ring, ringRead, next, 0, first)
-            if (first < ringSize) {
-                System.arraycopy(ring, 0, next, first, ringSize - first)
-            }
-        }
-        ring = next
-        ringRead = 0
-        ringWrite = ringSize
-    }
-
-    private fun ringWriteBytes(src: ByteArray, offset: Int, length: Int) {
-        ensureRingCapacity(length)
-        val first = minOf(length, ring.size - ringWrite)
-        System.arraycopy(src, offset, ring, ringWrite, first)
-        if (first < length) {
-            System.arraycopy(src, offset + first, ring, 0, length - first)
-        }
-        ringWrite = (ringWrite + length) % ring.size
-        ringSize += length
-    }
-
-    private fun ringWriteSilence(length: Int) {
-        if (length <= 0) return
-        ensureRingCapacity(length)
-        val first = minOf(length, ring.size - ringWrite)
-        java.util.Arrays.fill(ring, ringWrite, ringWrite + first, 0)
-        if (first < length) {
-            java.util.Arrays.fill(ring, 0, length - first, 0)
-        }
-        ringWrite = (ringWrite + length) % ring.size
-        ringSize += length
-    }
-
-    private fun ringReadBytes(dst: ByteArray, offset: Int, length: Int) {
-        val first = minOf(length, ring.size - ringRead)
-        System.arraycopy(ring, ringRead, dst, offset, first)
-        if (first < length) {
-            System.arraycopy(ring, 0, dst, offset + first, length - first)
-        }
-        ringRead = (ringRead + length) % ring.size
-        ringSize -= length
-    }
-
-    private fun ringDrop(length: Int) {
-        if (length <= 0 || ring.size == 0) return
-        ringRead = (ringRead + length) % ring.size
-        ringSize -= length
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 视频均衡器（系统 Equalizer，挂当前播放 session）
@@ -1169,100 +868,6 @@ private fun SectionTitle(text: String) {
     Spacer(Modifier.height(8.dp))
 }
 
-/** 延迟选择：预设 chips + 自定义（可填负数）。 */
-@Composable
-fun DelayPicker(
-    title: String,
-    kind: String,
-    valueMs: Int,
-    presets: List<Int>,
-    onChange: (Int) -> Unit,
-) {
-    var showCustom by remember { mutableStateOf(false) }
-    Text(
-        "$title：${formatDelayMs(valueMs, kind)}",
-        style = MaterialTheme.typography.bodyLarge,
-    )
-    Spacer(Modifier.height(6.dp))
-    ChipRow {
-        presets.forEach { preset ->
-            AppChip(
-                selected = valueMs == preset,
-                onClick = { onChange(preset) },
-                label = if (preset == 0) "不延迟" else "$preset",
-            )
-        }
-        AppChip(
-            selected = valueMs !in presets,
-            onClick = { showCustom = true },
-            label = "自定义…",
-        )
-    }
-    if (showCustom) {
-        SignedNumberDialog(
-            title = "自定义$title（毫秒）",
-            initial = valueMs,
-            hint = "正数是${kind}晚一点，负数是${kind}早一点",
-            onConfirm = {
-                onChange(it)
-                showCustom = false
-            },
-            onDismiss = { showCustom = false },
-        )
-    }
-}
-
-/** 可填负数的数值输入（Theme 里的 CustomNumberDialog 只支持正数）。 */
-@Composable
-fun SignedNumberDialog(
-    title: String,
-    initial: Int,
-    hint: String,
-    onConfirm: (Int) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var text by remember { mutableStateOf(initial.toString()) }
-    val value = text.trim().toIntOrNull()
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { input ->
-                        text = input.filterIndexed { index, c ->
-                            c.isDigit() || (c == '-' && index == 0)
-                        }
-                    },
-                    singleLine = true,
-                    suffix = { Text("毫秒") },
-                    keyboardOptions = KeyboardOptions(
-                        // 用普通键盘，保证能输入负号
-                        keyboardType = KeyboardType.Text
-                    ),
-                    isError = text.isNotEmpty() && value == null,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    hint,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = value != null,
-                onClick = { value?.let(onConfirm) },
-            ) { Text("确定") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
 /** 字幕样式预览：所见即所得（颜色/描边/背景/位置/字号）。 */
 @Composable
 fun SubtitlePreview(store: Store) {
@@ -1272,7 +877,7 @@ fun SubtitlePreview(store: Store) {
             .fillMaxWidth()
             .height(110.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF22314A)),
+            .background(Color(0xFF1D2026)),
     ) {
         Box(
             Modifier
@@ -1322,7 +927,7 @@ fun SubtitleStyleControls(store: Store) {
                     .border(
                         width = if (selected) 3.dp else 1.dp,
                         color = if (selected) {
-                            MaterialTheme.colorScheme.primary
+                            MaterialTheme.colorScheme.onSurface
                         } else {
                             MaterialTheme.colorScheme.outlineVariant
                         },
@@ -1336,7 +941,7 @@ fun SubtitleStyleControls(store: Store) {
                 // 颜色名只给读屏，界面上是色块
                 Text(
                     name.take(1),
-                    color = Color(0xFF22314A),
+                    color = Color(0xFF1D2026),
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -1376,109 +981,9 @@ fun SubtitleStyleControls(store: Store) {
     )
 }
 
-/** 画质滤镜控件（设置页和播放页共用）。 */
-@Composable
-fun FilterControls(store: Store) {
-    val settings = store.settings
-    val values = FilterValues(
-        settings.filterBrightness,
-        settings.filterContrast,
-        settings.filterSaturation,
-    )
-    ChipRow {
-        FILTER_PRESETS.forEach { (name, preset) ->
-            AppChip(
-                selected = values == preset,
-                onClick = {
-                    store.updateSettings {
-                        it.copy(
-                            filterBrightness = preset.brightness,
-                            filterContrast = preset.contrast,
-                            filterSaturation = preset.saturation,
-                        )
-                    }
-                },
-                label = name,
-            )
-        }
-    }
-    Spacer(Modifier.height(6.dp))
-    FilterSliderRow("亮度", settings.filterBrightness, -50f..50f) { v ->
-        store.updateSettings { it.copy(filterBrightness = v) }
-    }
-    FilterSliderRow("对比度", settings.filterContrast, -50f..50f) { v ->
-        store.updateSettings { it.copy(filterContrast = v) }
-    }
-    FilterSliderRow("饱和度", settings.filterSaturation, -100f..100f) { v ->
-        store.updateSettings { it.copy(filterSaturation = v) }
-    }
-}
-
-@Composable
-private fun FilterSliderRow(
-    label: String,
-    value: Int,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Int) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(56.dp), style = MaterialTheme.typography.bodyLarge)
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.toInt()) },
-            valueRange = range,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            if (value > 0) "+$value" else "$value",
-            Modifier.width(44.dp),
-            style = MaterialTheme.typography.bodyMedium,
-        )
-    }
-}
-
-/** 音量增强控件（设置页和播放页共用）。 */
-@Composable
-fun VolumeBoostControls(store: Store) {
-    val settings = store.settings
-    Text(
-        "音量增强 ${settings.volumeBoostPct}%",
-        style = MaterialTheme.typography.bodyLarge,
-    )
-    Spacer(Modifier.height(6.dp))
-    ChipRow {
-        VOLUME_BOOST_PRESETS.forEach { preset ->
-            AppChip(
-                selected = settings.volumeBoostPct == preset,
-                onClick = {
-                    store.updateSettings { it.copy(volumeBoostPct = preset) }
-                },
-                label = "$preset%",
-            )
-        }
-    }
-    Slider(
-        value = settings.volumeBoostPct.toFloat(),
-        onValueChange = { v ->
-            store.updateSettings {
-                it.copy(volumeBoostPct = v.toInt().coerceIn(100, 200))
-            }
-        },
-        valueRange = 100f..200f,
-        steps = 99,
-    )
-    if (boostNeedsWarning(settings.volumeBoostPct)) {
-        Text(
-            "超过 150% 容易破音，声音发刺就调低一点。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
 /**
- * 设置「视频」组的增强部分：解码方式、音量增强、音频/字幕延迟、
- * 字幕样式、画质滤镜、电量时钟、小窗/后台/截图、记住每视频设置。
+ * 设置「视频」组的增强部分：解码方式、字幕样式、电量时钟、
+ * 小窗/后台/截图、记住每视频设置。
  * 外壳把它接进 Settings 的 video 组即可。
  */
 @Composable
@@ -1486,9 +991,7 @@ fun PlayerSettingsExtras(store: Store) {
     val settings = store.settings
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         ExtrasCard {
-            SectionTitle("解码与声音")
-            Text("解码方式", style = MaterialTheme.typography.bodyLarge)
-            Spacer(Modifier.height(6.dp))
+            SectionTitle("解码方式")
             ChipRow {
                 AppChip(
                     selected = settings.decoderChoice == DecoderChoice.AUTO,
@@ -1523,39 +1026,11 @@ fun PlayerSettingsExtras(store: Store) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(12.dp))
-            VolumeBoostControls(store)
-            Spacer(Modifier.height(8.dp))
-            DelayPicker(
-                title = "音频延迟",
-                kind = "声音",
-                valueMs = settings.audioDelayMs,
-                presets = AUDIO_DELAY_PRESETS,
-                onChange = { ms ->
-                    store.updateSettings { it.copy(audioDelayMs = clampAudioDelayMs(ms)) }
-                },
-            )
         }
 
         ExtrasCard {
             SectionTitle("字幕样式")
             SubtitleStyleControls(store)
-            DelayPicker(
-                title = "字幕延迟",
-                kind = "字幕",
-                valueMs = settings.subtitleDelayMs,
-                presets = SUBTITLE_DELAY_PRESETS,
-                onChange = { ms ->
-                    store.updateSettings {
-                        it.copy(subtitleDelayMs = clampSubtitleDelayMs(ms))
-                    }
-                },
-            )
-        }
-
-        ExtrasCard {
-            SectionTitle("画质滤镜")
-            FilterControls(store)
         }
 
         ExtrasCard {
@@ -1594,7 +1069,7 @@ fun PlayerSettingsExtras(store: Store) {
             )
             ExtrasSwitchRow(
                 title = "记住每个视频的设置",
-                subtitle = "每个视频单独记住亮度、倍速和画面大小",
+                subtitle = "每个视频单独记住亮度和画面大小",
                 checked = settings.rememberPerVideo,
                 onCheckedChange = { on ->
                     store.updateSettings { it.copy(rememberPerVideo = on) }

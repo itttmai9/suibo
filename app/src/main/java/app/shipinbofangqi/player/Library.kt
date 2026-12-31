@@ -243,6 +243,9 @@ object ThumbnailCache {
     fun put(key: String, bitmap: Bitmap) {
         cache.put(key, bitmap)
     }
+    fun remove(key: String) {
+        cache.remove(key)
+    }
 
     fun clear() = cache.evictAll()
 }
@@ -260,8 +263,97 @@ fun coverWidthBucket(targetWidthPx: Int): Int = when {
 }
 
 private fun coverMemoryKey(item: VideoItem, bucket: Int, blurred: Boolean): String =
-    "cover|$bucket|${if (blurred) "blur" else "clear"}|${item.uriString}" +
+    // v2：旧版本会把黑场帧缓存下来，换 key 后旧黑封面不再命中，会重新多时间点取帧。
+    "cover-v2|$bucket|${if (blurred) "blur" else "clear"}|${item.uriString}" +
         "|${item.sizeBytes}|${item.durationMs}"
+
+/** 取帧候选时间（微秒）：避开片头黑场，多试几个位置。 */
+internal fun coverCandidateTimesUs(durationMs: Long): List<Long> {
+    if (durationMs <= 0) {
+        return listOf(1_000L, 3_000L, 5_000L, 8_000L).map { it * 1_000L }
+    }
+    val maxMs = (durationMs - 500L).coerceAtLeast(0L)
+    val candidatesMs = listOf(
+        (durationMs * 0.06).toLong(),
+        (durationMs * 0.14).toLong(),
+        (durationMs * 0.28).toLong(),
+        (durationMs * 0.45).toLong(),
+        (durationMs * 0.65).toLong(),
+        (durationMs * 0.82).toLong(),
+        1_000L,
+        3_000L,
+        5_000L,
+    )
+    return candidatesMs
+        .map { it.coerceIn(0L, maxMs) * 1_000L }
+        .distinct()
+}
+
+/** 近乎纯黑的帧不算封面：绝大多数采样点都很暗才判定，避免误杀正常暗场景。 */
+internal fun isNearBlackPixels(pixels: IntArray): Boolean {
+    if (pixels.isEmpty()) return false
+    var dark = 0
+    var luminanceSum = 0L
+    for (pixel in pixels) {
+        val alpha = (pixel ushr 24) and 0xff
+        val r = (pixel ushr 16) and 0xff
+        val g = (pixel ushr 8) and 0xff
+        val b = pixel and 0xff
+        val luminance = if (alpha < 16) 0 else (r * 299 + g * 587 + b * 114) / 1000
+        if (luminance <= 20) dark++
+        luminanceSum += luminance
+    }
+    val average = luminanceSum.toDouble() / pixels.size
+    return dark >= pixels.size * 0.985 && average <= 26.0
+}
+
+internal fun isNearBlackBitmap(bitmap: Bitmap): Boolean = runCatching {
+    val source = if (bitmap.config == Bitmap.Config.HARDWARE) {
+        bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching false
+    } else {
+        bitmap
+    }
+    val sample = Bitmap.createScaledBitmap(source, 24, 18, true)
+    val pixels = IntArray(24 * 18)
+    sample.getPixels(pixels, 0, 24, 0, 0, 24, 18)
+    val result = isNearBlackPixels(pixels)
+    if (sample !== source) sample.recycle()
+    if (source !== bitmap) source.recycle()
+    result
+}.getOrDefault(false)
+
+/** 从已打开的 retriever 多时间点取帧；全是黑场就返回 null，界面显示暗色占位。 */
+internal fun extractNonBlackFrame(
+    retriever: MediaMetadataRetriever,
+    durationMs: Long,
+): Bitmap? {
+    val duration = if (durationMs > 0) {
+        durationMs
+    } else {
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            ?.toLongOrNull() ?: 0L
+    }
+    for (timeUs in coverCandidateTimesUs(duration)) {
+        val frame = runCatching {
+            retriever.getFrameAtTime(
+                timeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            )
+        }.getOrNull() ?: continue
+        if (!isNearBlackBitmap(frame)) return frame
+        frame.recycle()
+    }
+    return null
+}
+
+private fun cachedCover(key: String): Bitmap? {
+    val bitmap = ThumbnailCache.get(key) ?: return null
+    if (isNearBlackBitmap(bitmap)) {
+        ThumbnailCache.remove(key)
+        return null
+    }
+    return bitmap
+}
 
 /** 只有本机文件封面才落盘；隐私空间/演示/网络的不存。 */
 private fun coverDiskCacheable(item: VideoItem): Boolean {
@@ -327,7 +419,8 @@ private fun writeCoverDiskCache(file: File, bitmap: Bitmap) {
 private fun readCoverDiskCache(file: File): Bitmap? {
     if (!file.isFile || file.length() <= 0) return null
     val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-    if (bmp == null) {
+    if (bmp == null || isNearBlackBitmap(bmp)) {
+        // 旧黑场封面直接删掉，重新多时间点取帧；取不到就显示暗色占位，不再纯黑。
         runCatching { file.delete() }
         return null
     }
@@ -341,7 +434,7 @@ fun peekThumbnail(item: VideoItem, coverMode: CoverMode, targetWidthPx: Int = 38
     if (coverMode == CoverMode.HIDDEN) return null
     val bucket = coverWidthBucket(targetWidthPx)
     val blurred = coverMode == CoverMode.BLUR
-    ThumbnailCache.get(coverMemoryKey(item, bucket, blurred))?.let { return it }
+    cachedCover(coverMemoryKey(item, bucket, blurred))?.let { return it }
     if (!blurred) DemoThumbs.map[item.id]?.let { return it }
     return null
 }
@@ -362,13 +455,13 @@ private fun loadCoverBitmap(
 ): Bitmap? {
     val bucket = coverWidthBucket(targetWidthPx)
     val key = coverMemoryKey(item, bucket, blurred)
-    ThumbnailCache.get(key)?.let { return it }
+    cachedCover(key)?.let { return it }
     if (!blurred) DemoThumbs.map[item.id]?.let { return it }
 
     val lock = coverLoadLocks.getOrPut(key) { Any() }
     try {
         synchronized(lock) {
-            ThumbnailCache.get(key)?.let { return it }
+            cachedCover(key)?.let { return it }
             val cacheable = coverDiskCacheable(item)
             if (cacheable) {
                 readCoverDiskCache(coverDiskFile(context, item, bucket, blurred))?.let {
@@ -403,33 +496,67 @@ private fun loadCoverBitmap(
 /** 抽一帧清晰封面（只进内存缓存，不落盘；落盘由 loadCoverBitmap 决定）。 */
 private fun loadClearCoverInMemory(context: Context, item: VideoItem, bucket: Int): Bitmap? {
     val clearKey = coverMemoryKey(item, bucket, false)
-    ThumbnailCache.get(clearKey)?.let { return it }
+    cachedCover(clearKey)?.let { return it }
     DemoThumbs.map[item.id]?.let { return it }
     val uri = Uri.parse(item.uriString)
     var bitmap: Bitmap? = null
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        bitmap = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+        (uri.scheme == "content" || uri.scheme == "file")
+    ) {
+        val systemThumb = runCatching {
             context.contentResolver.loadThumbnail(uri, Size(bucket, bucket * 9 / 16), null)
         }.getOrNull()
+        if (systemThumb != null && !isNearBlackBitmap(systemThumb)) {
+            bitmap = systemThumb
+        } else {
+            // 系统缩略图是黑场时不能直接用，继续自己多时间点抽帧。
+            systemThumb?.recycle()
+        }
     }
     if (bitmap == null) {
-        // SAF 文件等 loadThumbnail 拿不到的，抽一帧再缩小
-        val retriever = MediaMetadataRetriever()
-        bitmap = try {
-            retriever.setDataSource(context, uri)
-            val frame = retriever.getFrameAtTime(
-                1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            ) ?: retriever.frameAtTime
-            frame?.let { scaleDown(it, bucket) }
-        } catch (e: Exception) {
-            null
-        } finally {
-            runCatching { retriever.release() }
-        }
+        bitmap = extractCoverFrame(context, item)
     }
     if (bitmap != null && bitmap.width > bucket) bitmap = scaleDown(bitmap, bucket)
     if (bitmap != null) ThumbnailCache.put(clearKey, bitmap)
     return bitmap
+}
+
+/**
+ * 自己抽帧：优先真实文件路径，其次 content/file 地址，最后网络地址。
+ * 继续观看里存的是旧记录时，文件路径/地址任一能打开就能拿到对应封面。
+ */
+private fun extractCoverFrame(context: Context, item: VideoItem): Bitmap? {
+    val uri = Uri.parse(item.uriString)
+    val path = item.filePath.ifBlank {
+        when {
+            uri.scheme == "file" -> uri.path ?: ""
+            item.uriString.startsWith("/") -> item.uriString
+            else -> ""
+        }
+    }
+    val retriever = MediaMetadataRetriever()
+    try {
+        val openers = mutableListOf<() -> Unit>()
+        if (path.isNotBlank() && File(path).isFile) {
+            openers += { retriever.setDataSource(path) }
+        }
+        openers += { retriever.setDataSource(context, uri) }
+        if (uri.scheme == "http" || uri.scheme == "https") {
+            openers += { retriever.setDataSource(item.uriString, emptyMap()) }
+        }
+        for (open in openers) {
+            try {
+                open()
+                return extractNonBlackFrame(retriever, item.durationMs)
+            } catch (e: Exception) {
+                // 这个来源打不开，再试下一个；已打开但全黑场则直接返回 null 显示占位。
+                continue
+            }
+        }
+        return null
+    } finally {
+        runCatching { retriever.release() }
+    }
 }
 
 /**
@@ -460,6 +587,8 @@ fun prefetchCover(context: Context, item: VideoItem, coverMode: CoverMode, targe
         else loadThumbnail(context, item, targetWidthPx)
     }
 }
+
+internal fun scaleCoverDown(src: Bitmap, maxWidth: Int): Bitmap = scaleDown(src, maxWidth)
 
 private fun scaleDown(src: Bitmap, maxWidth: Int): Bitmap {
     if (src.width <= maxWidth) return src
