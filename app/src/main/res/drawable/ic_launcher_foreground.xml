@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 白色播放三角，圆角 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,35 L76,54 L44,73 Q40,75.5 40,71 L40,37 Q40,32.5 44,35 Z" />
+</vector>

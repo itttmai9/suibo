@@ -1,0 +1,11 @@
+*.keystore
+*.jks
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+screenshots/
+*.apk
+*.aab
+gradle/wrapper/gradle-wrapper.jar
