@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.33
+// @version      3.9.34
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -3361,31 +3361,51 @@
       if (!btn.closest || !btn.closest('ul.tags-list')) btn.remove();
     });
     var settings = blockSettings();
+    // 恢复网站两列：上一版把 li 改成整行 flex，网站原两列
+    // (inline-block/float)被挤成一列。改在 ul 上定两列网格，
+    // li 只在自己格子里排，标签名完整优先可换行不截断。
+    document.querySelectorAll('ul.tags-list').forEach(function (ul) {
+      if (!ul.querySelector('a[href*="/tags/"]')) return;
+      ul.style.display = 'grid';
+      ul.style.gridTemplateColumns = 'minmax(0,1fr) minmax(0,1fr)';
+      ul.style.columnGap = '10px';
+      ul.style.rowGap = '2px';
+    });
     tagsListLinks().forEach(function (a) {
-      if (a.dataset.xvTagBlockBound) return;
       var slug = tagSlugOfLink(a);
       if (!slug || isTagIndexSlug(slug) || !a.parentElement) return;
-      a.dataset.xvTagBlockBound = '1';
       var b = a.querySelector('b');
       var name = ((b && b.textContent) || slug).trim() || slug;
-      // 一行排齐：标签名可缩略，数量和按钮不换行不被挤掉
       var li = a.parentElement;
       li.style.display = 'flex';
-      li.style.alignItems = 'center';
+      li.style.alignItems = 'flex-start';
       li.style.gap = '4px';
+      li.style.minWidth = '0';
+      li.style.width = 'auto';
+      li.style.float = 'none';
       a.style.display = 'inline-flex';
+      a.style.flexWrap = 'wrap';
       a.style.alignItems = 'center';
-      a.style.gap = '4px';
+      a.style.gap = '2px 4px';
       a.style.flex = '1 1 auto';
       a.style.minWidth = '0';
-      a.style.whiteSpace = 'nowrap';
+      a.style.whiteSpace = 'normal';
       if (b) {
-        b.style.overflow = 'hidden';
-        b.style.textOverflow = 'ellipsis';
-        b.style.whiteSpace = 'nowrap';
+        b.style.overflow = 'visible';
+        b.style.textOverflow = 'clip';
+        b.style.whiteSpace = 'normal';
+        b.style.overflowWrap = 'anywhere';
+        b.style.minWidth = '0';
+      }
+      var zhSpan = a.querySelector('.xv-tag-zh');
+      if (zhSpan) {
+        zhSpan.style.whiteSpace = 'normal';
+        zhSpan.style.flex = '0 1 auto';
       }
       var badge = a.querySelector('.navbadge');
       if (badge) badge.style.flex = 'none';
+      if (a.dataset.xvTagBlockBound) return;
+      a.dataset.xvTagBlockBound = '1';
       var btn = el('button', 'border:0;border-radius:999px;padding:1px 7px;' +
         'color:#fff;font-size:11px;line-height:1.5;cursor:pointer;flex:none;' +
         'white-space:nowrap;-webkit-tap-highlight-color:transparent', '屏蔽');
@@ -3412,7 +3432,7 @@
       var name = ((b && b.textContent) || '').trim();
       if (zh.toLowerCase() === name.toLowerCase()) return;
       var span = el('span', 'color:#9ecbff;font-size:12px;font-weight:400;' +
-        'white-space:nowrap;flex:none', '（' + zh + '）');
+        'white-space:normal;flex:0 1 auto', '（' + zh + '）');
       span.className = 'xv-tag-zh';
       var badge = a.querySelector('.navbadge');
       if (badge) a.insertBefore(span, badge);
