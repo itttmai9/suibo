@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.49
+// @version      3.9.51
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -306,7 +306,7 @@
     try { rawNow = localStorage.getItem('xvdl_block'); } catch (e) {}
     if (blockSettingsCache && rawNow === blockSettingsRaw) return blockSettingsCache;
     var s = { ai: true, anime: true, ads: true, elderly: true, fat: true, ebony: true, watchedMark: true, downloadedMark: true, dedupe: true, translate: true,
-      onlyFav: false, durationFilter: 'all',
+      onlyFav: false, hideDownloaded: true, durationFilter: 'all',
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
@@ -324,7 +324,7 @@
       if (typeof saved.ebony === 'boolean') s.ebony = saved.ebony;
       ['watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
        'playerMemory', 'resume', 'maxQuality',
-       'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+       'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
         if (typeof saved[key] === 'boolean') s[key] = saved[key];
       });
       if (typeof saved.durationFilter === 'string') s.durationFilter = saved.durationFilter;
@@ -656,6 +656,7 @@
     if (kind === 'author' || kind === 'category' || kind === 'red' || kind === 'censored') return true;
     if (kind === 'duration' || kind === 'dup' || kind === 'notfav') return true;
     if (kind === 'quality' || kind === 'views' || kind === 'old') return true;
+    if (kind === 'downloaded') return true;
     return true; // 自定义词一直生效
   }
 
@@ -786,6 +787,24 @@
   }
   function applyBlockingInner() {
     safe(ensureHideCss, 'hideCss');
+    // 重复卡清理：网站自己加载和脚本加载撞车时同视频会出现两份，
+    // 只留第一份，后面的直接删掉，免得滚动时重复出现
+    var seenIds = new Set();
+    document.querySelectorAll('.thumb-block').forEach(function (b) {
+      var a = findVideoLink(b);
+      var id = a ? videoIdFromHref(a.getAttribute('href')) : '';
+      if (!id) return;
+      if (seenIds.has(id)) { b.remove(); return; }
+      seenIds.add(id);
+    });
+    // 滚动锚点：异步分类判定会隐藏视口上方卡片，页面高度变了
+    // 位置就跳。记下当前第一张可见卡，处理完对齐回去
+    var anchorBlock = null, anchorTop = 0;
+    var allBlocks = document.querySelectorAll('.thumb-block');
+    for (var ai = 0; ai < allBlocks.length; ai++) {
+      var r = allBlocks[ai].getBoundingClientRect();
+      if (r.bottom > 80 && r.height > 0) { anchorBlock = allBlocks[ai]; anchorTop = r.top; break; }
+    }
     var blocks = findVideoBlocks();
     hiddenOnPage = 0;
     var settings = blockSettings();
@@ -907,6 +926,11 @@
         if (age > 7) kind = 'old';
       }
       if (!isBlockedKind(kind) && !matchesOnlyWords(text)) kind = 'only';
+      // 隐藏已下载（用户 2027-01-02）：主页/列表去掉下过的，作者新更新
+      // 没下过不在已下载记录里，正常显示；作者主页豁免（author 放行，
+      // 这里也显式跳过）。下完 markDownloaded 会重判，卡片随即消失。
+      if (!isBlockedKind(kind) && settings.hideDownloaded && !author &&
+          downloaded.has(videoIdFromHref(videoUrl))) kind = 'downloaded';
       if (!isBlockedKind(kind) && !author &&
           (blockedCats.size || settings.blockCensored)) {
         var vid = videoIdFromHref(videoUrl);
@@ -950,6 +974,14 @@
       safe(refreshTagsPageBlockButtons, 'tagsBlockBtns');
       safe(translateTagsPage, 'translateTags');
       lastRedPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
+    }
+    if (anchorBlock && anchorBlock.isConnected &&
+        !anchorBlock.hasAttribute('data-xv-blocked')) {
+      var newTop = anchorBlock.getBoundingClientRect().top;
+      var delta = newTop - anchorTop;
+      if (Math.abs(delta) > 2 && window.scrollY > 0) {
+        window.scrollBy(0, delta);
+      }
     }
     var redPromoHidden = lastRedPromoHidden;
     if (blockBtn) {
@@ -1085,6 +1117,8 @@
       ['去重复', 'dedupe'], ['标题翻译', 'translate']]);
     var filterRow = chipRow([['只看模式', 'onlyMode'], ['只看收藏', 'onlyFav'],
       ['只看高清', 'onlyHD'], ['只看新视频', 'onlyNew']]);
+    var hideDownloadedRow = el('div', 'display:grid;grid-template-columns:1fr;gap:6px;margin-top:8px');
+    hideDownloadedRow.appendChild(chip('隐藏已下载（作者主页不藏）', 'hideDownloaded'));
 
     var durationRow = el('div', 'display:flex;align-items:center;gap:6px;margin-top:8px');
     durationRow.appendChild(el('span', 'color:#8fa3bf;font-size:13px;flex:none', '时长'));
@@ -1661,6 +1695,7 @@
       tabBody = [
         groupTitle('筛选'),
         filterRow,
+        hideDownloadedRow,
         durationRow,
         viewsRow,
         sortRow,
@@ -2313,7 +2348,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom);
@@ -3092,7 +3127,7 @@
     ai: 'AI', anime: '动漫', elderly: '老年', fat: '肥胖', ebony: '黑人',
     author: '已屏蔽作者', category: '屏蔽分类', censored: '有码', custom: '自定义词', only: '只看模式',
     duration: '时长不符', dup: '重复', notfav: '非收藏作者',
-    quality: '非高清', views: '不够热门', old: '不是新视频'
+    quality: '非高清', views: '不够热门', old: '不是新视频', downloaded: '已下载'
   };
   function unblockedIds() { return new Set(loadJsonList('xvdl_unblocked')); }
   function restoreBlockedVideo(id) {
@@ -3318,13 +3353,32 @@
   function isCategoryLikePage() {
     return /^\/(c|lang|trans|gay|red|premium)(\/|$)/.test(location.pathname);
   }
+  var siteLoadMoreAt = 0;
+  function siteLoadMoreBtn() {
+    var b = document.querySelector('#load-more-button');
+    if (!b) return null;
+    var c = document.querySelector('#load-more-container');
+    if (c && (c.classList.contains('hidden') ||
+        getComputedStyle(c).display === 'none')) return null;
+    return b;
+  }
   function checkInfiniteScroll() {
     if (isVideoPage || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
-    if (!refreshInfiniteNext()) return;
     var nearBottom = window.innerHeight + window.scrollY >=
       document.documentElement.scrollHeight - 1200;
-    if (nearBottom) loadNextPage();
+    if (!nearBottom) return;
+    // 网站自己有 Show more 加载（实测首页）：点它让网站自己加，
+    // 脚本再抓一遍插入会和网站的重复、位置乱跳
+    var btn = siteLoadMoreBtn();
+    if (btn) {
+      if (Date.now() - siteLoadMoreAt < 2500) return;
+      siteLoadMoreAt = Date.now();
+      btn.click();
+      return;
+    }
+    if (!refreshInfiniteNext()) return;
+    loadNextPage();
   }
   function setupInfiniteScroll() {
     if (isVideoPage || isCategoryLikePage()) { infiniteNext = ''; return; }
