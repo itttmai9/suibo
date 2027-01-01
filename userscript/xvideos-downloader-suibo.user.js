@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.28
+// @version      3.9.29
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -303,7 +303,7 @@
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
-      onlyMode: false, categoryBlock: true, blockRed: true, hidePromoBar: true, categorySyncV2: true,
+      onlyMode: false, categoryBlock: true, blockRed: true, hidePromoBar: true, hideMenuExtras: true, categorySyncV2: true,
       categories: ['ai', 'bbw', 'black_woman'], customCategories: [],
       onlyWords: ['白虎', 'shaved', 'bald', 'smooth', 'hairless', '无毛', '光滑'],
       custom: [] };
@@ -317,7 +317,7 @@
       if (typeof saved.ebony === 'boolean') s.ebony = saved.ebony;
       ['watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
        'playerMemory', 'resume', 'maxQuality',
-       'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar'].forEach(function (key) {
+       'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
         if (typeof saved[key] === 'boolean') s[key] = saved[key];
       });
       if (typeof saved.durationFilter === 'string') s.durationFilter = saved.durationFilter;
@@ -564,7 +564,7 @@
     if (document.getElementById('xvdl-hide-css')) return;
     var style = document.createElement('style');
     style.id = 'xvdl-hide-css';
-    style.textContent = '[data-xv-blocked],[data-xv-ad-hidden],[data-xv-promo-hidden],[data-xv-red-promo-hidden]{display:none !important;' +
+    style.textContent = '[data-xv-blocked],[data-xv-ad-hidden],[data-xv-promo-hidden],[data-xv-red-promo-hidden],[data-xv-menu-hidden]{display:none !important;' +
       'height:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important}' +
       '';
     (document.head || document.documentElement).appendChild(style);
@@ -783,6 +783,7 @@
     safe(sortThumbBlocks, 'sort');
     safe(applyAds, 'ads');
     safe(applyPromoBar, 'promoBar');
+    safe(applyMenuLinks, 'menuLinks');
     var redPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
@@ -913,7 +914,7 @@
       return row;
     }
     var blockRow = chipRow([['动漫', 'anime'], ['老年', 'elderly'], ['广告', 'ads'], ['RED', 'blockRed'],
-      ['顶栏', 'hidePromoBar']]);
+      ['顶栏', 'hidePromoBar'], ['菜单', 'hideMenuExtras']]);
     var markRow = chipRow([['已看', 'watchedMark'], ['已下载', 'downloadedMark'],
       ['去重复', 'dedupe'], ['标题翻译', 'translate']]);
     var filterRow = chipRow([['只看模式', 'onlyMode'], ['只看收藏', 'onlyFav'],
@@ -1543,6 +1544,73 @@
     });
   }
 
+
+  // 网站主菜单：已选屏蔽的分类入口也藏掉整行（实测菜单在 #nav，
+  // 分类是 li.dyntop-cat > a[href="/c/Arab-159"]，变性/男同是
+  // li.dyn > a[href="/trans?fmc=1"] / a[href="/gay?fmc=1"]）。
+  // 另有「菜单」开关（默认开）藏 RED视频/简介/女友/游戏/色情明星/频道。
+  // 设置一改 applyBlocking 就重跑，这里每次按当前选择重判，取消即恢复。
+  function menuLinkSlug(pathname) {
+    var m = pathname.match(/^\/c\/([^/]+?)(?:-\d+)?\/?$/i);
+    if (m) return normCategory(decodeURIComponent(m[1]));
+    if (/^\/trans(?:\/|$)/i.test(pathname)) return 'transsexual';
+    if (/^\/gay(?:\/|$)/i.test(pathname)) return 'gay';
+    m = pathname.match(/^\/switch-sexual-orientation\/([^/]+)\//i);
+    if (m) return normCategory(decodeURIComponent(m[1]));
+    // 自定义分类也认菜单里可能出现的标签/语言入口
+    m = pathname.match(/^\/(?:tags|lang)\/([^/]+?)(?:-\d+)?\/?$/i);
+    if (m) return normCategory(decodeURIComponent(m[1]));
+    return '';
+  }
+  function isMenuLink(a) {
+    if (!a.closest || a.closest('#xv-dl-wrap, .thumb-block')) return false;
+    if (a.closest('#nav, #main-cats-sub-list, .head__menu-line__main-menu, nav, header')) return true;
+    var li = a.closest('li');
+    if (li && /(^|\s)(dyn|dyntop-cat)(\s|$)/.test(li.className || '')) return true;
+    // 移动端菜单若被网站克隆到别处：装着多个分类链接的列表也算菜单
+    var list = a.closest('ul, ol');
+    if (!list) return false;
+    var count = 0;
+    list.querySelectorAll('a[href]').forEach(function (x) {
+      var href = x.getAttribute('href') || '';
+      if (/^\/(c\/|trans(?:[/?#]|$)|gay(?:[/?#]|$))/.test(href)) count++;
+    });
+    return count >= 5;
+  }
+  function isMenuExtraLink(a, url) {
+    var path = url.pathname.replace(/\/+$/, '') || '/';
+    var cls = typeof a.className === 'string' ? a.className : '';
+    var text = (a.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/(^|\s)red-ticket(\s|$)/.test(cls)) return true;
+    if (/^https?:\/\/([^/]+\.)?xvideos\.red(\/|$)/i.test(a.href || '')) return true;
+    if (path === '/profileslist' || path === '/pornstars-index' ||
+        path === '/channels-index') return true;
+    if (/(^|\s)nutaku-games(\s|$)/.test(cls)) return true;
+    if (/^(games?|游戏|遊戲)$/i.test(text)) return true;
+    if (/^(girlfriend|ai girlfriend|女友|ai女友|ai 女友)$/i.test(text)) return true;
+    // 女友/游戏是外站推广链接，网址参数固定，文字被翻译时靠这个兜底
+    if (/[?&]z=(5925570|5907568)(&|$)/.test(url.search || '')) return true;
+    return false;
+  }
+  function applyMenuLinks() {
+    var settings = blockSettings();
+    var blockedCats = settings.categoryBlock
+      ? blockedCategorySet(settings) : new Set();
+    document.querySelectorAll('a[href]').forEach(function (a) {
+      if (!isMenuLink(a)) return;
+      var url;
+      try { url = new URL(a.getAttribute('href'), location.href); }
+      catch (e) { return; }
+      var slug = menuLinkSlug(url.pathname);
+      var hide = !!(slug && blockedCats.has(slug)) ||
+        !!(settings.hideMenuExtras && isMenuExtraLink(a, url));
+      var row = a.closest('li') || a;
+      if (hide) row.dataset.xvMenuHidden = slug && blockedCats.has(slug)
+        ? 'category' : 'extra';
+      else if (row.dataset.xvMenuHidden) delete row.dataset.xvMenuHidden;
+    });
+  }
+
   function applyAds() {
     var enabled = blockSettings().ads;
     ensureAdCss(enabled);
@@ -1883,7 +1951,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom);
