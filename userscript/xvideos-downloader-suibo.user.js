@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.55
-// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
+// @version      3.9.57
+// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
@@ -890,6 +890,12 @@
         if (!authorName) authorName = author.slug;
       }
       var pageUrl = normalizeVideoUrl(videoUrl);
+      // 随播同步的已下载名单：作者+标题命中文件名匹配键就先学到
+      // 这张卡的视频 id，下面的已下载标/隐藏已下载同一次判定就生效
+      safe(function () {
+        learnSyncDone(authorSlug, authorName, videoTitle,
+          videoIdFromHref(videoUrl));
+      }, 'syncDone');
       safe(function () {
         addCoverBar(block, authorSlug, authorName, pageUrl, videoTitle);
       }, 'coverBar');
@@ -1012,9 +1018,8 @@
       }
       break;
     }
-    // 屏蔽后页面变短、还贴着底部时补一页：以前只靠滚动事件，
-    // 新增大多被屏蔽时没人再滚，加载就停了
-    safe(scheduleInfiniteCheck, 'infiniteRecheck');
+    // 不自动补页：屏蔽后页面变短也不翻页，只有用户自己
+    // 往下滚接近底部才加载（用户 2027-01-02：没翻也加载）
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
       blockBtn.textContent = totalHidden > 0
@@ -3447,6 +3452,7 @@
     return /^\/(c|lang|trans|gay|red|premium)(\/|$)/.test(location.pathname);
   }
   var siteLoadInFlight = false, siteLoadChain = 0;
+  var infiniteUserArmed = false, infiniteLastScrollY = 0;
   var siteCardsBefore = 0, siteLoadStartedAt = 0;
   var infiniteCheckTimer = null;
   function siteLoadMoreBtn() {
@@ -3465,7 +3471,7 @@
   }
   function nearPageBottom() {
     return window.innerHeight + window.scrollY >=
-      document.documentElement.scrollHeight - 1200;
+      document.documentElement.scrollHeight - 800;
   }
   function scheduleInfiniteCheck() {
     if (infiniteCheckTimer) return;
@@ -3481,15 +3487,9 @@
     if (!siteLoadInFlight) return;
     if (cardCount() > siteCardsBefore) {
       siteLoadInFlight = false;
+      infiniteUserArmed = false; // 一批只加载一次，等用户再往下滚
+      siteLoadChain = 0;
       applyBlocking();
-      // 新增大多被屏蔽、还贴着底部：自动补下一批（最多连补 6 批，
-      // 用户再滚才重置，免得无限连点）
-      if (nearPageBottom() && siteLoadChain < 6) {
-        siteLoadChain++;
-        scheduleInfiniteCheck();
-      } else {
-        siteLoadChain = 0;
-      }
       return;
     }
     if (Date.now() - siteLoadStartedAt > 10000) {
@@ -3503,13 +3503,13 @@
     if (isVideoPage || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
     if (Date.now() < suppressInfiniteUntil) return;
-    if (!nearPageBottom()) { siteLoadChain = 0; return; }
+    if (!infiniteUserArmed) return; // 没自己往下滚就不加载
+    if (!nearPageBottom()) return;
     // 网站自己有 Show more 加载（实测首页）：点它让网站自己加，
     // 脚本再抓一遍插入会和网站的重复、位置乱跳
     var btn = siteLoadMoreBtn();
     if (btn || siteLoadInFlight) {
       if (siteLoadInFlight) return; // 一批没回来绝不再点
-      if (siteLoadChain >= 6) return; // 连补到上限等用户再滚，别把全站翻完
       siteLoadInFlight = true;
       siteCardsBefore = cardCount();
       siteLoadStartedAt = Date.now();
@@ -3526,13 +3526,17 @@
     if (!validNextUrl(infiniteNext)) infiniteNext = '';
     if (!infiniteListenerOn) {
       infiniteListenerOn = true;
+      infiniteLastScrollY = window.scrollY;
       window.addEventListener('scroll', function () {
-        if (Date.now() >= suppressInfiniteUntil) siteLoadChain = 0;
+        var y = window.scrollY;
+        var down = y > infiniteLastScrollY + 4;
+        infiniteLastScrollY = y;
+        if (!down || Date.now() < suppressInfiniteUntil) return;
+        infiniteUserArmed = true;
         checkInfiniteScroll();
       }, { passive: true });
     }
-    // 页面被屏蔽得太短、根本滚不动时也触发一次，不然永远等不到滚动事件
-    setTimeout(checkInfiniteScroll, 900);
+    // 不做定时触发：页面短/屏蔽后也不自动翻，等用户往下滚
   }
   function activateLazyImages(root) {
     (root || document).querySelectorAll('.thumb-block img').forEach(function (img) {
@@ -3667,14 +3671,7 @@
           ? '（第 ' + (parseInt(pageMatch[1], 10) + 1) + ' 页）' : '') +
           '，新增 ' + added + ' 个' +
           (visibleNew < added ? '（屏蔽了 ' + (added - visibleNew) + ' 个）' : ''));
-        // 新增的大多被屏蔽、看着像没加载时，自动再翻一页补上
-        // （最多连翻 4 页，分类查询后还会再隐藏，靠滚动继续触发）
-        if (visibleNew < 6 && infiniteNext && infinitePages < 30 &&
-            (loadNextPage.chain = (loadNextPage.chain || 0) + 1) <= 4) {
-          setTimeout(loadNextPage, 350);
-        } else {
-          loadNextPage.chain = 0;
-        }
+        infiniteUserArmed = false; // 只加载一页，等用户再往下滚
       } else {
         // 抓回来的全是已有的：说明下一页地址不对或已到最后，
         // 不再假报成功，停在这里免得反复抓同一页
@@ -3682,8 +3679,8 @@
         showToast('下一页没有新视频，已停止自动加载');
       }
     }).catch(function () {
+      infiniteUserArmed = false;
       showToast('下一页加载失败，检查网络后往下滚重试');
-      setTimeout(scheduleInfiniteCheck, 3000);
     }).then(function () {
       infiniteLoading = false;
     });
@@ -4681,8 +4678,81 @@
     try { localStorage.setItem(doneKey(), JSON.stringify(Array.from(set))); } catch (e) {}
   }
 
+  // 随播同步过来的已下载名单（注入脚本前 App 放进 window.__suiboXvDone）：
+  // ids 是已完成下载任务 page 链接里的视频 id，直接合并进已下载记录；
+  // keys 是扫 Download/随播 文件名（作者 - 标题）生成的「作者|标题」
+  // 匹配键，卡片作者+标题命中时学到这张卡的 id 并合并，之后靠 id 认。
+  // 没在随播里跑（油猴版）时没有这个变量，整段自动跳过。
+  var suiboSyncCache; // undefined=还没读，null=没有同步数据
+  function suiboSync() {
+    if (suiboSyncCache !== undefined) return suiboSyncCache;
+    var data = null;
+    try {
+      var w = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+      data = w.__suiboXvDone || window.__suiboXvDone || null;
+    } catch (e) {}
+    if (!data || typeof data !== 'object') { suiboSyncCache = null; return null; }
+    var byAuthor = new Map();
+    (Array.isArray(data.keys) ? data.keys : []).forEach(function (k) {
+      if (typeof k !== 'string') return;
+      var bar = k.indexOf('|');
+      if (bar <= 0 || bar === k.length - 1) return;
+      var a = k.slice(0, bar), t = k.slice(bar + 1);
+      if (!byAuthor.has(a)) byAuthor.set(a, new Set());
+      byAuthor.get(a).add(t);
+    });
+    suiboSyncCache = {
+      ids: Array.isArray(data.ids) ? data.ids : [],
+      byAuthor: byAuthor
+    };
+    return suiboSyncCache;
+  }
+  // 归一化必须和随播 XvDoneSync.kt 的 normSyncText 一模一样：
+  // 转小写，只留字母数字（文件名里的下划线/空格/标点全去掉）
+  function normSyncText(s) {
+    return String(s || '').toLowerCase().replace(
+      /[^a-z0-9\u00e0-\u024f\u0400-\u04ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g, '');
+  }
+  function syncKeyHit(authorText, titleNorm) {
+    var sync = suiboSync();
+    if (!sync || !authorText || !titleNorm) return false;
+    var titles = sync.byAuthor.get(normSyncText(authorText));
+    if (!titles || !titles.size) return false;
+    if (titles.has(titleNorm)) return true;
+    // 文件名太长被截断（随播成品名有长度上限）或卡片标题被截断时，
+    // 长前缀对上也算；门槛拉高，免得同作者的续集/上下集误认成已下载
+    var hit = false;
+    titles.forEach(function (t) {
+      if (hit) return;
+      if (t.length >= 60 && titleNorm.indexOf(t) === 0) hit = true;
+      else if (titleNorm.length >= 50 && t.indexOf(titleNorm) === 0) hit = true;
+    });
+    return hit;
+  }
+  // 作者（slug 或显示名）+标题命中同步匹配键时，把视频 id 学进已下载
+  // 记录并存好（xvdl_done_all），返回是否命中。只写记录、不重判页面：
+  // 调用方同一次判定里用的就是同一份集合，标/隐藏立刻生效。
+  function learnSyncDone(authorSlug, authorName, title, ids) {
+    var sync = suiboSync();
+    if (!sync || !sync.byAuthor.size) return false;
+    var titleNorm = normSyncText(title);
+    if (!titleNorm) return false;
+    if (!syncKeyHit(authorSlug, titleNorm) &&
+        !syncKeyHit(authorName, titleNorm)) return false;
+    var set = loadGlobalDone();
+    var changed = false;
+    (Array.isArray(ids) ? ids : [ids]).forEach(function (id) {
+      if (id != null && id !== '' && !set.has(String(id))) {
+        set.add(String(id)); changed = true;
+      }
+    });
+    if (changed) saveGlobalDone();
+    return true;
+  }
+
   // 全局已下载集合：列表页靠它标「已下载」。作者面板存的是数字 id、
-  // 封面链接里是字符串 id，两种都存；旧的各作者键启动时合并进来。
+  // 封面链接里是字符串 id，两种都存；旧的各作者键启动时合并进来，
+  // 随播同步过来的 id 也在这里合并。
   var globalDoneCache = null;
   function loadGlobalDone() {
     if (globalDoneCache) return globalDoneCache;
@@ -4697,6 +4767,10 @@
         });
       }
     } catch (e) {}
+    var sync = suiboSync();
+    if (sync) sync.ids.forEach(function (id) {
+      if (id != null && id !== '') set.add(String(id));
+    });
     globalDoneCache = set;
     saveGlobalDone();
     return set;
@@ -4719,9 +4793,14 @@
   }
   function videoDone(v, set) {
     set = set || loadGlobalDone();
-    return set.has(String(v.id)) ||
-      (v.pageId && set.has(String(v.pageId))) ||
-      set.has(videoIdFromHref(v.url));
+    if (set.has(String(v.id)) ||
+        (v.pageId && set.has(String(v.pageId))) ||
+        set.has(videoIdFromHref(v.url))) return true;
+    // 作者面板里：标题命中随播同步的文件名匹配键，学到 id 后算已下载
+    // （勾选时自动跳过、列表标「已下过」都靠这里）
+    if (author && v.title && learnSyncDone(author.slug, author.slug, v.title,
+        [v.id, v.pageId, videoIdFromHref(v.url)])) return true;
+    return false;
   }
 
   /* ================= 扫作者的全部视频 ================= */
@@ -6102,6 +6181,7 @@
     infiniteNext = '';
     siteLoadInFlight = false;
     siteLoadChain = 0;
+    infiniteUserArmed = false;
     safe(buildUI, 'buildUI');
     safe(setupInfiniteScroll, 'infiniteScroll');
     safe(setupTagBlocking, 'tagBlocking');
