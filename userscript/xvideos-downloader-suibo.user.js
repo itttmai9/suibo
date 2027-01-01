@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.47
+// @version      3.9.49
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -4404,15 +4404,15 @@
     }
     var bar = el('div', 'position:absolute;left:0;right:0;bottom:0;z-index:30;' +
       'display:flex;align-items:stretch;' +
-      'background:linear-gradient(180deg,rgba(5,10,20,0),rgba(5,10,20,.42) 38%,rgba(5,10,20,.58));' +
-      'backdrop-filter:blur(10px) saturate(140%);-webkit-backdrop-filter:blur(10px) saturate(140%);' +
-      'border-top:1px solid rgba(255,255,255,.10);padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.85)');
+      'background:linear-gradient(180deg,rgba(5,10,20,0),rgba(5,10,20,.20) 38%,rgba(5,10,20,.34));' +
+      'backdrop-filter:blur(6px) saturate(130%);-webkit-backdrop-filter:blur(6px) saturate(130%);' +
+      'border-top:1px solid rgba(255,255,255,.06);padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.9)');
     bar.className = 'xv-cover-bar';
     // A 式：图标在上、小字在下，一行六格（用户 2027-01-02 选定）
     var item = function (icon, label, fn) {
       var b = el('button', 'flex:1;min-width:0;border:0;background:none;color:#fff;' +
         'display:flex;flex-direction:column;align-items:center;gap:1px;' +
-        'padding:6px 0 7px;cursor:pointer;' +
+        'padding:6px 0 7px;cursor:pointer;touch-action:manipulation;' +
         '-webkit-tap-highlight-color:transparent');
       var iconEl = el('span', 'font-size:16px;line-height:1.2', icon);
       var labelEl = el('span', 'font-size:11px;line-height:1.25;white-space:nowrap;color:#dbe5f2', label);
