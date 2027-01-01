@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.28
+// @version      3.9.29
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -303,7 +303,7 @@
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
-      onlyMode: false, categoryBlock: true, blockRed: true, hidePromoBar: true, hideMenuExtras: true, categorySyncV2: true,
+      onlyMode: false, categoryBlock: true, blockRed: true, blockCensored: false, hidePromoBar: true, hideMenuExtras: true, categorySyncV2: true,
       categories: ['ai', 'bbw', 'black_woman'], customCategories: [],
       onlyWords: ['白虎', 'shaved', 'bald', 'smooth', 'hairless', '无毛', '光滑'],
       custom: [] };
@@ -317,7 +317,7 @@
       if (typeof saved.ebony === 'boolean') s.ebony = saved.ebony;
       ['watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
        'playerMemory', 'resume', 'maxQuality',
-       'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+       'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
         if (typeof saved[key] === 'boolean') s[key] = saved[key];
       });
       if (typeof saved.durationFilter === 'string') s.durationFilter = saved.durationFilter;
@@ -406,6 +406,7 @@
       }
       if (selCats.indexOf('gay') !== -1 && /[^a-z]gay[^a-z]/.test(t)) return 'category';
     }
+    if (bs.blockCensored && isCensoredText(t)) return 'censored';
     var custom = bs.custom;
     for (i = 0; i < custom.length; i++) {
       if (custom[i] && t.indexOf(String(custom[i]).toLowerCase()) !== -1) return 'custom';
@@ -430,10 +431,29 @@
     ['interracial','异族'],['indian','印度'],['creampie','中出'],
     ['solo_and_masturbation','自慰'],['ai','AI'],['asmr','ASMR']
   ];
+  // 菜单里多出来的其实是标签入口（用户截图：2d/按摩/动漫/高潮/麻豆/
+  // 日本/中国/Cosplay/Furry/Mmd/Pmv/Roblox 等），网站 /tags 共 2000+
+  // 个标签，常用预设补下面这些，其余靠自定义分类。slug 与 /tags 列表
+  // 和视频页 keywords 字段逐个核对（2027-01-02）。
+  var EXTRA_CATEGORIES = [
+    ['2d','2D'],['3d','3D'],['massage','按摩'],['anime','动漫'],
+    ['orgasm','高潮'],['madou','麻豆'],['japanese','日本'],['chinese','中国'],
+    ['korean','韩国'],['cosplay','Cosplay'],['furry','Furry'],['mmd','MMD'],
+    ['pmv','PMV'],['roblox','Roblox'],['housewife','人妻'],['nurse','护士'],
+    ['teacher','教师'],['maid','女仆'],['bondage','捆绑'],['bdsm','BDSM'],
+    ['voyeur','偷拍'],['outdoor','户外'],['bikini','比基尼'],['pregnant','孕妇'],
+    ['threesome','三人'],['orgy','群P'],['hotwife','淫妻'],['office','办公室'],
+    ['uniform','制服'],['tattoo','纹身'],['glasses','眼镜'],['hairy','多毛']
+  ];
   // 变性分区在视频页 categories 字段/标题里可能写作 shemale 等别名，统一归一
   var CATEGORY_ALIASES = {
     transsexual: ['shemale', 'transgender', 'trans', 'tranny', 'ladyboy', 'futanari'],
-    gay: ['homosexual', 'gay_porn']
+    gay: ['homosexual', 'gay_porn'],
+    anime: ['hentai', 'cartoon', 'toons', 'animated'],
+    '3d': ['3d_hentai', '3d_animation'],
+    chinese: ['china'],
+    orgasm: ['orgasms', 'female_orgasm'],
+    housewife: ['wife', 'hot_wife']
   };
   function normCategory(x) {
     var n = String(x || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -461,7 +481,7 @@
   var catCache = null;
   function loadCatCache() {
     if (catCache) return catCache;
-    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats') || '{}'); }
+    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats2') || '{}'); }
     catch (e) { catCache = {}; }
     if (!catCache || typeof catCache !== 'object' || Array.isArray(catCache)) catCache = {};
     return catCache;
@@ -471,19 +491,41 @@
     if (keys.length > 2000) {
       keys.slice(0, keys.length - 2000).forEach(function (k) { delete catCache[k]; });
     }
-    try { localStorage.setItem('xvdl_video_cats', JSON.stringify(catCache)); }
+    try { localStorage.setItem('xvdl_video_cats2', JSON.stringify(catCache)); }
     catch (e) {
       // 存满了清掉一半再试，实在不行只用内存缓存
       var ks = Object.keys(catCache);
       ks.slice(0, Math.floor(ks.length / 2)).forEach(function (k) { delete catCache[k]; });
-      try { localStorage.setItem('xvdl_video_cats', JSON.stringify(catCache)); } catch (e2) {}
+      try { localStorage.setItem('xvdl_video_cats2', JSON.stringify(catCache)); } catch (e2) {}
     }
   }
   function parseCategoriesFromHtml(html) {
-    var m = String(html || '').match(/"categories"\s*:\s*"([^"]*)"/) ||
-      String(html || '').match(/wpn_categories\s*=\s*"([^"]*)"/);
+    var text = String(html || '');
+    var m = text.match(/"categories"\s*:\s*"([^"]*)"/) ||
+      text.match(/wpn_categories\s*=\s*"([^"]*)"/);
     if (!m) return null;
-    return m[1].split(',').map(normCategory).filter(Boolean);
+    var out = m[1].split(',').map(normCategory).filter(Boolean);
+    // 标签在 keywords 字段里（实测 cosplay 视频：categories 没有 cosplay，
+    // keywords 里有），一并收进来，标签预设才能判
+    var k = text.match(/"keywords"\s*:\s*"([^"]*)"/);
+    if (k) {
+      k[1].split(',').map(normCategory).filter(Boolean).forEach(function (x) {
+        if (out.indexOf(x) === -1) out.push(x);
+      });
+    }
+    return out;
+  }
+  // 有码识别：标题/分类/标签里写了有码、马赛克、censored（uncensored
+  // 是无码，不能误伤）。没写明的查不出来，只能靠这些标志。
+  function isCensoredText(text) {
+    var t = ' ' + String(text || '').toLowerCase().replace(/[_-]+/g, ' ') + ' ';
+    if (t.indexOf('有码') !== -1 || t.indexOf('有碼') !== -1 ||
+        t.indexOf('马赛克') !== -1 || t.indexOf('馬賽克') !== -1 ||
+        t.indexOf('mosaic') !== -1) return true;
+    if (/[^a-z]censored[^a-z]/.test(t) &&
+        t.indexOf('uncensored') === -1 && t.indexOf('无码') === -1 &&
+        t.indexOf('無碼') === -1) return true;
+    return false;
   }
   var catQueue = [], catQueued = new Set(), catActive = 0;
   function queueCategoryCheck(id, pageUrl) {
@@ -545,7 +587,7 @@
     if (kind === 'elderly') return s.elderly;
     if (kind === 'fat') return s.fat;
     if (kind === 'ebony') return s.ebony;
-    if (kind === 'author' || kind === 'category' || kind === 'red') return true;
+    if (kind === 'author' || kind === 'category' || kind === 'red' || kind === 'censored') return true;
     if (kind === 'duration' || kind === 'dup' || kind === 'notfav') return true;
     if (kind === 'quality' || kind === 'views' || kind === 'old') return true;
     return true; // 自定义词一直生效
@@ -753,11 +795,14 @@
         if (age > 7) kind = 'old';
       }
       if (!isBlockedKind(kind) && !matchesOnlyWords(text)) kind = 'only';
-      if (!isBlockedKind(kind) && blockedCats.size && !author) {
+      if (!isBlockedKind(kind) && !author &&
+          (blockedCats.size || settings.blockCensored)) {
         var vid = videoIdFromHref(videoUrl);
         var vcats = loadCatCache()[vid];
         if (vcats) {
           if (vcats.some(function (c) { return blockedCats.has(c); })) kind = 'category';
+          else if (settings.blockCensored &&
+              isCensoredText(vcats.join(' '))) kind = 'censored';
         } else {
           queueCategoryCheck(vid, pageUrl);
         }
@@ -914,7 +959,7 @@
       return row;
     }
     var blockRow = chipRow([['动漫', 'anime'], ['老年', 'elderly'], ['广告', 'ads'], ['RED', 'blockRed'],
-      ['顶栏', 'hidePromoBar'], ['菜单', 'hideMenuExtras']]);
+      ['有码', 'blockCensored'], ['顶栏', 'hidePromoBar'], ['菜单', 'hideMenuExtras']]);
     var markRow = chipRow([['已看', 'watchedMark'], ['已下载', 'downloadedMark'],
       ['去重复', 'dedupe'], ['标题翻译', 'translate']]);
     var filterRow = chipRow([['只看模式', 'onlyMode'], ['只看收藏', 'onlyFav'],
@@ -1185,10 +1230,10 @@
     var catNodes = [];
     var catGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px');
     catGrid.appendChild(chip('总开关', 'categoryBlock'));
-    SITE_CATEGORIES.forEach(function (item) {
+    function catBtn(item) {
       var slug = item[0];
       var on = (s.categories || []).indexOf(slug) !== -1;
-      catGrid.appendChild(mkBtn(item[1],
+      return mkBtn(item[1],
         'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;' +
         '-webkit-tap-highlight-color:transparent;color:#fff;' +
         (on ? 'background:#e62117;font-weight:700' : 'background:rgba(255,255,255,.14)'),
@@ -1205,9 +1250,38 @@
           saveBlockSettings(s);
           applyBlocking();
           openBlockSettingsRefresh(prevMode);
-        }));
-    });
+        });
+    }
+    SITE_CATEGORIES.forEach(function (item) { catGrid.appendChild(catBtn(item)); });
     catNodes.push(catGrid);
+    // 更多分类（标签）：默认折叠，可搜索，选中的直接露出来
+    var extraWrap = el('div', 'margin-top:8px');
+    var extraGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;margin-top:6px');
+    var extraSearch = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.25);' +
+      'border-radius:10px;background:rgba(255,255,255,.10);color:#fff;padding:9px 12px;' +
+      'font-size:14px;outline:none;margin-top:6px;display:none');
+    extraSearch.type = 'text';
+    extraSearch.placeholder = '搜分类，如：按摩 / cosplay';
+    var extraOpen = EXTRA_CATEGORIES.some(function (item) {
+      return (s.categories || []).indexOf(item[0]) !== -1;
+    });
+    function renderExtra() {
+      extraGrid.innerHTML = '';
+      var q = extraSearch.value.trim().toLowerCase();
+      EXTRA_CATEGORIES.filter(function (item) {
+        return !q || item[1].toLowerCase().indexOf(q) !== -1 ||
+          item[0].indexOf(q) !== -1;
+      }).forEach(function (item) { extraGrid.appendChild(catBtn(item)); });
+      extraGrid.style.display = extraOpen || q ? 'grid' : 'none';
+      extraSearch.style.display = extraOpen || q ? 'block' : 'none';
+    }
+    extraSearch.addEventListener('input', renderExtra);
+    extraWrap.appendChild(mkBtn('更多分类（' + EXTRA_CATEGORIES.length + ' 个）',
+      BTN + ';width:100%', function () { extraOpen = !extraOpen; renderExtra(); }));
+    extraWrap.appendChild(extraSearch);
+    extraWrap.appendChild(extraGrid);
+    renderExtra();
+    catNodes.push(extraWrap);
     var customCatInput = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.25);' +
       'border-radius:10px;background:rgba(255,255,255,.10);color:#fff;padding:10px 12px;' +
       'font-size:14px;outline:none;margin-top:8px');
@@ -1951,7 +2025,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom);
@@ -2633,7 +2707,7 @@
   var lastBlockedList = [];
   var KIND_LABELS = {
     ai: 'AI', anime: '动漫', elderly: '老年', fat: '肥胖', ebony: '黑人',
-    author: '已屏蔽作者', category: '屏蔽分类', custom: '自定义词', only: '只看模式',
+    author: '已屏蔽作者', category: '屏蔽分类', censored: '有码', custom: '自定义词', only: '只看模式',
     duration: '时长不符', dup: '重复', notfav: '非收藏作者',
     quality: '非高清', views: '不够热门', old: '不是新视频'
   };
