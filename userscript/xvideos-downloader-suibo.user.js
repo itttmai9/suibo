@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.40
+// @version      3.9.41
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -848,7 +848,6 @@
       safe(function () {
         addCoverBar(block, authorSlug, authorName, pageUrl, videoTitle);
       }, 'coverBar');
-      safe(function () { bindPreview(block); }, 'preview');
       safe(function () {
         markWatchedBadge(block,
           settings.watchedMark && watched.has(videoIdFromHref(videoUrl)));
@@ -2418,10 +2417,12 @@
       '|' + normAuthor(authorName));
   }
 
-  /* ---- 封面预览：长按播放预览小视频，松手停 ---- */
-  var previewEl = null;
+  /* ---- 封面预览：点封面条「预览」按钮播放，再点停 ----
+     不用长按：长按会触发浏览器自己的菜单（用户 2027-01-02 选按钮） */
+  var previewEl = null, previewBtn = null;
   function stopPreview() {
     if (previewEl) { previewEl.remove(); previewEl = null; }
+    if (previewBtn) { previewBtn.textContent = '▶ 预览'; previewBtn = null; }
   }
   function previewUrlOf(block) {
     var img = block.querySelector('img');
@@ -2435,11 +2436,11 @@
     }
     return '';
   }
-  function startPreview(block) {
+  function startPreview(block, btn) {
     stopPreview();
     var url = previewUrlOf(block);
     var host = block.querySelector('.thumb-inside, .thumb') || block;
-    if (!url) { showToast('这个视频没有预览'); return; }
+    if (!url) { showToast('这个视频没有预览'); return false; }
     var video = document.createElement('video');
     video.src = url;
     video.muted = true;
@@ -2451,53 +2452,23 @@
     if (window.getComputedStyle(host).position === 'static') {
       host.style.position = 'relative';
     }
+    video.addEventListener('error', function () {
+      if (previewEl === video) { stopPreview(); showToast('这个视频没有预览'); }
+    });
     host.appendChild(video);
     previewEl = video;
+    previewBtn = btn || null;
+    if (previewBtn) previewBtn.textContent = '■ 停';
     video.play().catch(function () {});
+    return true;
   }
-  function bindPreview(block) {
-    if (block.dataset.xvPreviewBound) return;
-    block.dataset.xvPreviewBound = '1';
-    var timer = null, longPressed = false, startX = 0, startY = 0;
-    block.addEventListener('touchstart', function (e) {
-      if (e.target.closest && e.target.closest('button')) return;
-      var t = e.touches[0];
-      startX = t.clientX; startY = t.clientY;
-      longPressed = false;
-      timer = setTimeout(function () {
-        longPressed = true;
-        startPreview(block);
-      }, 450);
-    }, { passive: true });
-    block.addEventListener('touchmove', function (e) {
-      var t = e.touches[0];
-      if (Math.abs(t.clientX - startX) > 12 || Math.abs(t.clientY - startY) > 12) {
-        clearTimeout(timer);
-        stopPreview();
-      }
-    }, { passive: true });
-    ['touchend', 'touchcancel'].forEach(function (ev) {
-      block.addEventListener(ev, function () {
-        clearTimeout(timer);
-        stopPreview();
-      }, { passive: true });
-    });
-    block.addEventListener('click', function (e) {
-      if (longPressed) {
-        e.preventDefault();
-        e.stopPropagation();
-        longPressed = false;
-      }
-    }, true);
-    // 电脑上鼠标悬停预览
-    block.addEventListener('mouseenter', function () {
-      timer = setTimeout(function () { startPreview(block); }, 500);
-    });
-    block.addEventListener('mouseleave', function () {
-      clearTimeout(timer);
-      stopPreview();
-    });
+  function togglePreview(block, btn) {
+    if (previewEl && previewBtn === btn) { stopPreview(); return; }
+    startPreview(block, btn);
   }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stopPreview();
+  });
 
   /* ---- 封面按钮：收藏作者 / 直接下载 ---- */
   function coverButton(text, css, fn) {
@@ -4282,6 +4253,7 @@
       bar.appendChild(b);
       return b;
     };
+    item('▶ 预览', function (b) { togglePreview(block, b); });
     if (slug) {
       item('屏蔽作者', function () {
         blockAuthor(slug, name);
