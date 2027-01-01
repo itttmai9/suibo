@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         XVideos 一键下载
+// @name         XVideos 增强
 // @namespace    local.xvideos.downloader
 // @version      3.9.41
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载标记、收藏作者；设置导入导出
