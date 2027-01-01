@@ -2,8 +2,8 @@
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
 // @version      3.9.41
-// @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
-// @author       Muse
+// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载标记、收藏作者；设置导入导出
+// @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
 // @run-at       document-idle
