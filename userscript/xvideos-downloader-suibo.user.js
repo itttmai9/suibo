@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.53
+// @version      3.9.54
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -2776,11 +2776,43 @@
   var translateCache = null;
   var translateQueue = [];
   var translateBusy = 0;
+  var myMemoryDisabledUntil = 0;
+  try {
+    myMemoryDisabledUntil = parseInt(
+      localStorage.getItem('xvdl_mymemory_disabled_until') || '0', 10) || 0;
+  } catch (e) {}
+  // MyMemory 配额满时把警告全文塞进 translatedText，绝不能当译文显示/缓存
+  function isTranslationWarning(s) {
+    return typeof s === 'string' &&
+      (/MYMEMORY WARNING|USED ALL AVAILABLE FREE TRANSLATIONS|NEXT AVAILABLE IN|USAGELIMITS/i.test(s) ||
+       /^\s*(INVALID|QUERY LENGTH)\b/i.test(s));
+  }
+  function validTranslation(s) {
+    s = typeof s === 'string' ? s.trim() : '';
+    return (s && !isTranslationWarning(s)) ? s : '';
+  }
+  function disableMyMemory() {
+    // 警告说 24 小时后恢复，期间只用谷歌/词典，不再反复请求
+    myMemoryDisabledUntil = Date.now() + 24 * 60 * 60 * 1000;
+    try {
+      localStorage.setItem('xvdl_mymemory_disabled_until',
+        String(myMemoryDisabledUntil));
+    } catch (e) {}
+  }
   function loadTranslateCache() {
     if (translateCache) return translateCache;
     try {
       translateCache = JSON.parse(localStorage.getItem('xvdl_translate') || '{}');
     } catch (e) { translateCache = {}; }
+    // 清掉旧版已缓存的警告全文，避免更新后还插蓝字
+    var dirty = false;
+    Object.keys(translateCache).forEach(function (k) {
+      if (!validTranslation(translateCache[k])) {
+        delete translateCache[k];
+        dirty = true;
+      }
+    });
+    if (dirty) saveTranslateCache();
     return translateCache;
   }
   function saveTranslateCache() {
@@ -2803,10 +2835,13 @@
     var parse = function (text) {
       try {
         var data = JSON.parse(text);
-        return (data[0] || []).map(function (part) { return part[0] || ''; }).join('');
+        return validTranslation((data[0] || [])
+          .map(function (part) { return part[0] || ''; }).join(''));
       } catch (e) { return ''; }
     };
     var fallback = function () {
+      // 配额满已停用：直接失败不插入，只靠谷歌/词典
+      if (Date.now() < myMemoryDisabledUntil) { done(''); return; }
       // 谷歌翻译在用户网络可能不通，换 MyMemory 免费接口再试一次
       var url2 = 'https://api.mymemory.translated.net/get?q=' +
         encodeURIComponent(title) + '&langpair=en|zh-CN';
@@ -2814,13 +2849,23 @@
         try {
           var d = JSON.parse(text);
           var s = d && d.responseData && d.responseData.translatedText;
-          return (s && !/INVALID|QUERY LENGTH/i.test(s)) ? s : '';
+          var detail = [s, d && d.responseDetails, d && d.responseStatus]
+            .join(' ');
+          if ((d && d.quotaFinished) || isTranslationWarning(detail) ||
+              /quota|limit/i.test(String((d && d.responseDetails) || ''))) {
+            disableMyMemory();
+            return '';
+          }
+          return validTranslation(s);
         } catch (e) { return ''; }
       };
       if (typeof GM_xmlhttpRequest === 'function') {
         GM_xmlhttpRequest({
           method: 'GET', url: url2, timeout: 8000,
-          onload: function (res) { done(parse2(res.responseText)); },
+          onload: function (res) {
+            if (res.status === 403 || res.status === 429) disableMyMemory();
+            done(parse2(res.responseText));
+          },
           onerror: function () { done(''); },
           ontimeout: function () { done(''); }
         });
@@ -2856,6 +2901,7 @@
       var job = translateQueue.shift();
       translateBusy++;
       requestTranslation(job.title, function (translated) {
+        translated = validTranslation(translated);
         translateBusy--;
         if (translated && translated !== job.title) {
           loadTranslateCache()[job.title] = translated;
@@ -2870,6 +2916,11 @@
   }
   function translateTitle(block, title) {
     if (!blockSettings().translate || !needsTranslation(title)) return;
+    var oldLine = block.querySelector('.xv-translated-title');
+    if (oldLine && isTranslationWarning(oldLine.textContent)) {
+      oldLine.remove();
+      delete block.dataset.xvTranslated;
+    }
     if (block.dataset.xvTranslated) return;
     block.dataset.xvTranslated = '1';
     var titleEl = block.querySelector('.title, p.title, a[href*="/video"]');
@@ -2882,7 +2933,7 @@
       var under = block.querySelector('.thumb-under') || titleEl.parentElement || block;
       under.appendChild(lineEl);
     };
-    var cached = loadTranslateCache()[title];
+    var cached = validTranslation(loadTranslateCache()[title]);
     if (cached) { apply(cached); return; }
     translateQueue.push({ title: title, apply: apply });
     pumpTranslateQueue();
@@ -4255,7 +4306,7 @@
           } catch (e) {}
           if (lines.length === jobs.length) {
             jobs.forEach(function (j, idx) {
-              var zh = (lines[idx] || '').trim();
+              var zh = validTranslation(lines[idx] || '');
               if (zh) { loadTranslateCache()['tag:' + j.slug] = zh; j.apply(zh); }
               else if (j.onFail) j.onFail();
             });
