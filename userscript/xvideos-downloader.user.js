@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.53
+// @version      3.9.54
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -770,6 +770,7 @@
   }
 
   var extrasLastRun = 0, extrasSettingsVersion = -1, lastRedPromoHidden = 0;
+  var suppressInfiniteUntil = 0; // 锚点校正的程序滚动别触发加载下一页
   var cardTextCache = typeof WeakMap === 'function' ? new WeakMap() : new Map();
   var applyingBlocking = false, applyBlockingPending = false;
   function applyBlocking() {
@@ -787,26 +788,39 @@
   }
   function applyBlockingInner() {
     safe(ensureHideCss, 'hideCss');
-    // 重复卡清理：网站自己加载和脚本加载撞车时同视频会出现两份，
-    // 只留第一份，后面的直接删掉，免得滚动时重复出现
-    var seenIds = new Set();
+    // 滚动锚点必须在删重复卡/隐藏之前记：以前先删卡再记锚点，
+    // 视口上方重复卡被删造成的跳位没人补偿。记前几张可见卡，
+    // 处理完挑第一张还活着且没被屏蔽的对齐回去。
+    var anchorCands = [];
     document.querySelectorAll('.thumb-block').forEach(function (b) {
+      if (anchorCands.length >= 8) return;
+      var r = b.getBoundingClientRect();
+      if (r.bottom > 80 && r.height > 0 && !b.hasAttribute('data-xv-blocked')) {
+        anchorCands.push({ block: b, top: r.top });
+      }
+    });
+    // 重复卡清理：同视频 id 只留一份，优先留没被屏蔽的那份
+    // （以前无条件留第一份，第一份被屏蔽时能看的第二份也被删）。
+    // 非 .thumb-block 的卡片也算，免得换样式的重复卡漏网。
+    var byId = new Map();
+    findVideoBlocks().forEach(function (b) {
+      if (b.closest && b.closest('#xv-dl-wrap')) return;
       var a = findVideoLink(b);
       var id = a ? videoIdFromHref(a.getAttribute('href')) : '';
       if (!id) return;
-      if (seenIds.has(id)) { b.remove(); return; }
-      seenIds.add(id);
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(b);
     });
-    // 滚动锚点：异步分类判定会隐藏视口上方卡片，页面高度变了
-    // 位置就跳。记下当前第一张可见卡，处理完对齐回去
-    var anchorBlock = null, anchorTop = 0;
-    var allBlocks = document.querySelectorAll('.thumb-block');
-    for (var ai = 0; ai < allBlocks.length; ai++) {
-      var r = allBlocks[ai].getBoundingClientRect();
-      if (r.bottom > 80 && r.height > 0) { anchorBlock = allBlocks[ai]; anchorTop = r.top; break; }
-    }
+    byId.forEach(function (list) {
+      if (list.length < 2) return;
+      var keep = list.filter(function (b) {
+        return !b.hasAttribute('data-xv-blocked');
+      })[0] || list[0];
+      list.forEach(function (b) { if (b !== keep) b.remove(); });
+    });
     var blocks = findVideoBlocks();
     hiddenOnPage = 0;
+    var hiddenIds = new Set(); // 已屏蔽数按视频 id 去重，重复卡不重复计数
     var settings = blockSettings();
     var seenTitles = new Set();
     var watched = watchedIds();
@@ -911,7 +925,7 @@
                  (authorName && favAuthorKeys.has('n:' + normAuthor(authorName))))) kind = 'notfav';
       else if (!isBlockedKind(kind) && !durationMatches(blockDurationMinutes(block, text))) kind = 'duration';
       else if (!isBlockedKind(kind) && settings.dedupe && videoTitle) {
-        var titleKey = normalizeTitleKey(videoTitle, authorName);
+        var titleKey = normalizeTitleKey(videoTitle, ''); // 只按标题：有的卡作者没解析出来，带作者的键对不上
         if (seenTitles.has(titleKey)) kind = 'dup';
         else seenTitles.add(titleKey);
       }
@@ -948,13 +962,16 @@
       if (kind === 'only' || isBlockedKind(kind)) {
         block.dataset.xvBlocked = kind;
         collapseAncestors(block, 'xvBlocked');
-        hiddenOnPage++;
-        lastBlockedList.push({
+        var hidId = videoIdFromHref(videoUrl);
+        if (hidId && !hiddenIds.has(hidId)) {
+          hiddenIds.add(hidId);
+          lastBlockedList.push({
           id: videoIdFromHref(videoUrl),
           title: videoTitle,
           kind: kind,
           url: pageUrl
-        });
+          });
+        }
       } else if (block.dataset.xvBlocked) {
         delete block.dataset.xvBlocked;
         restoreAncestors(block, 'xvBlocked');
@@ -975,15 +992,29 @@
       safe(translateTagsPage, 'translateTags');
       lastRedPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     }
-    if (anchorBlock && anchorBlock.isConnected &&
-        !anchorBlock.hasAttribute('data-xv-blocked')) {
-      var newTop = anchorBlock.getBoundingClientRect().top;
-      var delta = newTop - anchorTop;
+    hiddenOnPage = hiddenIds.size;
+    // 广告/RED 推广数每次按 DOM 现数：以前用节流扫描的旧值，
+    // 和新算的视频数拼在一起总数就乱跳（179→279→202）
+    hiddenAdsOnPage = document.querySelectorAll('[data-xv-ad-hidden="1"]').length;
+    var redPromoHidden = document.querySelectorAll(
+      '[data-xv-red-promo-hidden="1"]').length;
+    lastRedPromoHidden = redPromoHidden;
+    for (var ci = 0; ci < anchorCands.length; ci++) {
+      var cand = anchorCands[ci];
+      if (!cand.block.isConnected ||
+          cand.block.hasAttribute('data-xv-blocked')) continue;
+      var cr = cand.block.getBoundingClientRect();
+      if (cr.height <= 0) continue;
+      var delta = cr.top - cand.top;
       if (Math.abs(delta) > 2 && window.scrollY > 0) {
+        suppressInfiniteUntil = Date.now() + 400;
         window.scrollBy(0, delta);
       }
+      break;
     }
-    var redPromoHidden = lastRedPromoHidden;
+    // 屏蔽后页面变短、还贴着底部时补一页：以前只靠滚动事件，
+    // 新增大多被屏蔽时没人再滚，加载就停了
+    safe(scheduleInfiniteCheck, 'infiniteRecheck');
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
       blockBtn.textContent = totalHidden > 0
@@ -3415,28 +3446,75 @@
   function isCategoryLikePage() {
     return /^\/(c|lang|trans|gay|red|premium)(\/|$)/.test(location.pathname);
   }
-  var siteLoadMoreAt = 0;
+  var siteLoadInFlight = false, siteLoadChain = 0;
+  var siteCardsBefore = 0, siteLoadStartedAt = 0;
+  var infiniteCheckTimer = null;
   function siteLoadMoreBtn() {
     var b = document.querySelector('#load-more-button');
     if (!b) return null;
     var c = document.querySelector('#load-more-container');
     if (c && (c.classList.contains('hidden') ||
         getComputedStyle(c).display === 'none')) return null;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true' ||
+        /(^|\s)(loading|disabled)(\s|$)/.test(b.className || '') ||
+        getComputedStyle(b).display === 'none') return null;
     return b;
+  }
+  function cardCount() {
+    return document.getElementsByClassName('thumb-block').length;
+  }
+  function nearPageBottom() {
+    return window.innerHeight + window.scrollY >=
+      document.documentElement.scrollHeight - 1200;
+  }
+  function scheduleInfiniteCheck() {
+    if (infiniteCheckTimer) return;
+    infiniteCheckTimer = setTimeout(function () {
+      infiniteCheckTimer = null;
+      checkInfiniteScroll();
+    }, 650);
+  }
+  // 网站加载一批后：等卡片数真的涨了才算完成。以前 2.5 秒节流
+  // 到点就再点，网站请求慢时连点多批，重复卡成批涌进来，
+  // 去重再成批删掉，就是重复反复出现+屏蔽数乱跳+跳位。
+  function pollSiteLoad() {
+    if (!siteLoadInFlight) return;
+    if (cardCount() > siteCardsBefore) {
+      siteLoadInFlight = false;
+      applyBlocking();
+      // 新增大多被屏蔽、还贴着底部：自动补下一批（最多连补 6 批，
+      // 用户再滚才重置，免得无限连点）
+      if (nearPageBottom() && siteLoadChain < 6) {
+        siteLoadChain++;
+        scheduleInfiniteCheck();
+      } else {
+        siteLoadChain = 0;
+      }
+      return;
+    }
+    if (Date.now() - siteLoadStartedAt > 10000) {
+      siteLoadInFlight = false; // 超时放行，下次滚动可重试，不自动连点
+      siteLoadChain = 0;
+      return;
+    }
+    setTimeout(pollSiteLoad, 700);
   }
   function checkInfiniteScroll() {
     if (isVideoPage || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
-    var nearBottom = window.innerHeight + window.scrollY >=
-      document.documentElement.scrollHeight - 1200;
-    if (!nearBottom) return;
+    if (Date.now() < suppressInfiniteUntil) return;
+    if (!nearPageBottom()) { siteLoadChain = 0; return; }
     // 网站自己有 Show more 加载（实测首页）：点它让网站自己加，
     // 脚本再抓一遍插入会和网站的重复、位置乱跳
     var btn = siteLoadMoreBtn();
-    if (btn) {
-      if (Date.now() - siteLoadMoreAt < 2500) return;
-      siteLoadMoreAt = Date.now();
+    if (btn || siteLoadInFlight) {
+      if (siteLoadInFlight) return; // 一批没回来绝不再点
+      if (siteLoadChain >= 6) return; // 连补到上限等用户再滚，别把全站翻完
+      siteLoadInFlight = true;
+      siteCardsBefore = cardCount();
+      siteLoadStartedAt = Date.now();
       btn.click();
+      setTimeout(pollSiteLoad, 700);
       return;
     }
     if (!refreshInfiniteNext()) return;
@@ -3448,7 +3526,10 @@
     if (!validNextUrl(infiniteNext)) infiniteNext = '';
     if (!infiniteListenerOn) {
       infiniteListenerOn = true;
-      window.addEventListener('scroll', checkInfiniteScroll, { passive: true });
+      window.addEventListener('scroll', function () {
+        if (Date.now() >= suppressInfiniteUntil) siteLoadChain = 0;
+        checkInfiniteScroll();
+      }, { passive: true });
     }
     // 页面被屏蔽得太短、根本滚不动时也触发一次，不然永远等不到滚动事件
     setTimeout(checkInfiniteScroll, 900);
@@ -3602,6 +3683,7 @@
       }
     }).catch(function () {
       showToast('下一页加载失败，检查网络后往下滚重试');
+      setTimeout(scheduleInfiniteCheck, 3000);
     }).then(function () {
       infiniteLoading = false;
     });
@@ -6018,6 +6100,8 @@
     infinitePages = 0;
     infiniteLoading = false;
     infiniteNext = '';
+    siteLoadInFlight = false;
+    siteLoadChain = 0;
     safe(buildUI, 'buildUI');
     safe(setupInfiniteScroll, 'infiniteScroll');
     safe(setupTagBlocking, 'tagBlocking');
