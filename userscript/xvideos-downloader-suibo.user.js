@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.49
+// @version      3.9.50
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -4404,9 +4404,8 @@
     }
     var bar = el('div', 'position:absolute;left:0;right:0;bottom:0;z-index:30;' +
       'display:flex;align-items:stretch;' +
-      'background:linear-gradient(180deg,rgba(5,10,20,0),rgba(5,10,20,.20) 38%,rgba(5,10,20,.34));' +
-      'backdrop-filter:blur(6px) saturate(130%);-webkit-backdrop-filter:blur(6px) saturate(130%);' +
-      'border-top:1px solid rgba(255,255,255,.06);padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.9)');
+      'background:linear-gradient(180deg,rgba(5,10,20,0),rgba(5,10,20,.10) 45%,rgba(5,10,20,.20));' +
+      'padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.95),0 0 8px rgba(0,0,0,.75)');
     bar.className = 'xv-cover-bar';
     // A 式：图标在上、小字在下，一行六格（用户 2027-01-02 选定）
     var item = function (icon, label, fn) {
