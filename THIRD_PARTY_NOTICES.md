@@ -7,6 +7,7 @@
 - AndroidX Media3 / ExoPlayer — Apache-2.0
 - AndroidX Compose / Material3 / Activity / Biometric / Fragment / AppCompat — Apache-2.0
 - Kotlin / kotlinx-coroutines — Apache-2.0
+- Apache Commons Compress — Apache-2.0
 - Robolectric（仅测试）— MIT
 - JUnit（仅测试）— EPL-1.0
 

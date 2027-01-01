@@ -100,7 +100,12 @@ data class UserScriptMeta(
     val grants: List<String> = emptyList(),
     val runAt: String = "",
     val downloadUrl: String = "",
-)
+    val updateUrl: String = "",
+    val author: String = "",
+) {
+    /** 联网更新用的地址：优先 @updateURL，没有就用 @downloadURL。 */
+    val effectiveUpdateUrl: String get() = updateUrl.ifEmpty { downloadUrl }
+}
 
 /** 解析 ==UserScript== 头。没有这个头、或没有 @name，返回 null。 */
 fun parseUserScriptMeta(code: String): UserScriptMeta? {
@@ -115,6 +120,8 @@ fun parseUserScriptMeta(code: String): UserScriptMeta? {
     var description = ""
     var runAt = ""
     var downloadUrl = ""
+    var updateUrl = ""
+    var author = ""
     val matches = mutableListOf<String>()
     val includes = mutableListOf<String>()
     val excludes = mutableListOf<String>()
@@ -135,7 +142,9 @@ fun parseUserScriptMeta(code: String): UserScriptMeta? {
             "exclude", "exclude-match" -> excludes += value
             "grant" -> grants += value
             "run-at" -> runAt = value.lowercase()
-            "downloadurl", "updateurl" -> if (downloadUrl.isEmpty()) downloadUrl = value
+            "downloadurl" -> if (downloadUrl.isEmpty()) downloadUrl = value
+            "updateurl" -> if (updateUrl.isEmpty()) updateUrl = value
+            "author" -> if (author.isEmpty()) author = value
         }
     }
     if (name.isEmpty()) return null
@@ -150,6 +159,8 @@ fun parseUserScriptMeta(code: String): UserScriptMeta? {
         grants = grants,
         runAt = runAt,
         downloadUrl = downloadUrl,
+        updateUrl = updateUrl,
+        author = author,
     )
 }
 
@@ -427,6 +438,8 @@ private fun storedScriptToJson(s: StoredScript): JSONObject = JSONObject().apply
         put("grants", JSONArray(s.meta.grants))
         put("runAt", s.meta.runAt)
         put("downloadUrl", s.meta.downloadUrl)
+        put("updateUrl", s.meta.updateUrl)
+        put("author", s.meta.author)
     })
 }
 
@@ -449,6 +462,8 @@ private fun storedScriptFromJson(o: JSONObject): StoredScript {
             grants = strList("grants"),
             runAt = m.optString("runAt"),
             downloadUrl = m.optString("downloadUrl"),
+            updateUrl = m.optString("updateUrl"),
+            author = m.optString("author"),
         ),
         code = o.optString("code"),
         enabled = o.optBoolean("enabled", true),
@@ -1093,8 +1108,11 @@ private fun demoStoredScripts(): List<StoredScript> = listOf(
         meta = UserScriptMeta(
             name = "XVideos 一键下载",
             namespace = "local.xvideos.downloader",
-            version = "3.9.6",
+            version = "3.9.18",
             description = "作者主页自由勾选批量下载；单个视频一键下载",
+            author = "Muse",
+            updateUrl = "https://raw.githubusercontent.com/itttmai9/suibo/main/" +
+                "userscript/xvideos-downloader-suibo.user.js",
             matches = listOf("*://*.xvideos.com/*", "*://xvideos.com/*"),
             grants = listOf("GM_download", "GM_xmlhttpRequest", "unsafeWindow"),
             runAt = "document-idle",
@@ -1132,6 +1150,23 @@ internal fun plainScriptSiteText(pattern: String): String {
     return if (host.isEmpty() || host == "*") "所有网页" else host
 }
 
+/** 每个脚本的更新检查状态（界面用）。 */
+private sealed interface ScriptUpdateUiState {
+    data object Checking : ScriptUpdateUiState
+    data object UpToDate : ScriptUpdateUiState
+    data class Available(val meta: UserScriptMeta, val code: String) : ScriptUpdateUiState
+    data class Failed(val message: String) : ScriptUpdateUiState
+    data object Updating : ScriptUpdateUiState
+}
+
+/** 等用户确认安装的脚本（在线库/贴链接下载后先弹确认）。 */
+private data class PendingInstall(
+    val meta: UserScriptMeta,
+    val code: String,
+    /** 来源作者（在线库给的；脚本自己写了 @author 时优先用脚本的）。 */
+    val sourceAuthor: String = "",
+)
+
 @Composable
 internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -> Unit) {
     val context = LocalContext.current
@@ -1156,9 +1191,15 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
     }
     var showPaste by remember { mutableStateOf(false) }
     var showUrl by remember { mutableStateOf(false) }
+    var showOnline by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<StoredScript?>(null) }
     var deleting by remember { mutableStateOf<StoredScript?>(null) }
     var importing by remember { mutableStateOf(false) }
+    var pendingInstall by remember { mutableStateOf<PendingInstall?>(null) }
+    var updateStates by remember {
+        mutableStateOf<Map<String, ScriptUpdateUiState>>(emptyMap())
+    }
+    var checkingAll by remember { mutableStateOf(false) }
 
     fun toast(text: String) {
         Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
@@ -1177,6 +1218,140 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
         val (next, replaced) = ScriptStore.upsert(context, meta, code)
         scripts = next
         toast(if (replaced) "已更新「${meta.name}」" else "已导入「${meta.name}」")
+    }
+
+    /** 在线/贴链接下载回来的脚本：先校验，再弹确认，确认了才装。 */
+    fun requestInstall(code: String, sourceAuthor: String = "") {
+        when (val v = validateDownloadedScript(code)) {
+            is ScriptValidation.Err -> toast(v.message)
+            is ScriptValidation.Ok -> pendingInstall = PendingInstall(v.meta, code, sourceAuthor)
+        }
+    }
+
+    fun setUpdateState(id: String, state: ScriptUpdateUiState?) {
+        updateStates = if (state == null) {
+            updateStates - id
+        } else {
+            updateStates + (id to state)
+        }
+    }
+
+    /** 联网查一个脚本有没有新版（结果写进 updateStates）。 */
+    fun checkUpdate(script: StoredScript, onDone: ((ScriptUpdateCheck) -> Unit)? = null) {
+        if (demo) {
+            toast("演示模式，不真的联网")
+            return
+        }
+        if (updateStates[script.id] == ScriptUpdateUiState.Checking) return
+        setUpdateState(script.id, ScriptUpdateUiState.Checking)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                checkScriptUpdateOnline(script.meta)
+            }
+            setUpdateState(
+                script.id,
+                when (result) {
+                    is ScriptUpdateCheck.Available ->
+                        ScriptUpdateUiState.Available(result.meta, result.code)
+                    is ScriptUpdateCheck.UpToDate -> ScriptUpdateUiState.UpToDate
+                    is ScriptUpdateCheck.Failed -> ScriptUpdateUiState.Failed(result.message)
+                    is ScriptUpdateCheck.NotHttps ->
+                        ScriptUpdateUiState.Failed("更新地址不是 https，不安全，没敢查")
+                    ScriptUpdateCheck.NoUpdateUrl -> null
+                },
+            )
+            onDone?.invoke(result)
+        }
+    }
+
+    /** 把查到的新版装上：保留开关状态；内置脚本的新版装成普通脚本，内置那份自动让位。 */
+    fun applyUpdate(script: StoredScript, available: ScriptUpdateUiState.Available) {
+        if (demo) {
+            toast("演示模式，不真的更新")
+            return
+        }
+        setUpdateState(script.id, ScriptUpdateUiState.Updating)
+        val (next, _) = ScriptStore.upsert(context, available.meta, available.code)
+        scripts = if (script.builtin) {
+            // 新版开关跟内置那份保持一致
+            ScriptStore.setEnabled(
+                context,
+                next.first {
+                    it.meta.name == available.meta.name &&
+                        it.meta.namespace == available.meta.namespace
+                }.id,
+                script.enabled,
+            )
+        } else {
+            next
+        }
+        setUpdateState(script.id, ScriptUpdateUiState.UpToDate)
+        toast(
+            if (script.builtin) {
+                "已更新到 ${available.meta.version}，新版在下面列表里"
+            } else {
+                "「${script.meta.name}」已更新到 ${available.meta.version}"
+            }
+        )
+    }
+
+    /** 全部检查：有更新地址的挨个查，最后汇总一句。 */
+    fun checkAllUpdates() {
+        if (demo) {
+            toast("演示模式，不真的联网")
+            return
+        }
+        if (checkingAll) return
+        val targets = (listOfNotNull(builtinScript) + scripts)
+            .filter { it.meta.effectiveUpdateUrl.isNotEmpty() }
+        if (targets.isEmpty()) {
+            toast("这些脚本都没有更新地址，没法联网检查")
+            return
+        }
+        checkingAll = true
+        scope.launch {
+            var available = 0
+            var failed = 0
+            for (script in targets) {
+                setUpdateState(script.id, ScriptUpdateUiState.Checking)
+                val result = withContext(Dispatchers.IO) {
+                    checkScriptUpdateOnline(script.meta)
+                }
+                when (result) {
+                    is ScriptUpdateCheck.Available -> {
+                        available++
+                        setUpdateState(
+                            script.id,
+                            ScriptUpdateUiState.Available(result.meta, result.code),
+                        )
+                    }
+                    is ScriptUpdateCheck.UpToDate ->
+                        setUpdateState(script.id, ScriptUpdateUiState.UpToDate)
+                    is ScriptUpdateCheck.Failed -> {
+                        failed++
+                        setUpdateState(script.id, ScriptUpdateUiState.Failed(result.message))
+                    }
+                    is ScriptUpdateCheck.NotHttps -> {
+                        failed++
+                        setUpdateState(
+                            script.id,
+                            ScriptUpdateUiState.Failed("更新地址不是 https，不安全，没敢查"),
+                        )
+                    }
+                    ScriptUpdateCheck.NoUpdateUrl -> setUpdateState(script.id, null)
+                }
+            }
+            checkingAll = false
+            toast(
+                when {
+                    available > 0 && failed > 0 ->
+                        "查了 ${targets.size} 个，$available 个有新版，$failed 个没查成"
+                    available > 0 -> "查了 ${targets.size} 个，$available 个有新版"
+                    failed > 0 -> "查了 ${targets.size} 个，$failed 个没查成，其余都是最新"
+                    else -> "查了 ${targets.size} 个，都是最新版"
+                }
+            )
+        }
     }
 
     val fileLauncher = rememberLauncherForActivityResult(
@@ -1279,6 +1454,26 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 ) { Text("网址导入", maxLines = 1, softWrap = false) }
             }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { showOnline = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                ) { Text("在线脚本库", maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = { checkAllUpdates() },
+                    enabled = !checkingAll,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        if (checkingAll) "正在检查…" else "全部检查更新",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
             if (importing) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -1371,6 +1566,50 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                             },
                         )
                     }
+                    // 更新状态行：没更新地址就直说，有新版给一键更新
+                    val updateUrl = script.meta.effectiveUpdateUrl
+                    val state = updateStates[script.id]
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            when {
+                                updateUrl.isEmpty() -> "没有更新地址，不能联网更新"
+                                !isHttpsScriptUrl(updateUrl) ->
+                                    "更新地址不是 https，不安全，不能联网更新"
+                                state == ScriptUpdateUiState.Checking -> "正在检查更新…"
+                                state == ScriptUpdateUiState.Updating -> "正在更新…"
+                                state == ScriptUpdateUiState.UpToDate -> "已是最新版"
+                                state is ScriptUpdateUiState.Available ->
+                                    "有新版 ${state.meta.version}"
+                                state is ScriptUpdateUiState.Failed -> state.message
+                                else -> ""
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state is ScriptUpdateUiState.Available) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (updateUrl.isNotEmpty() && isHttpsScriptUrl(updateUrl)) {
+                            if (state is ScriptUpdateUiState.Available) {
+                                TextButton(
+                                    onClick = { applyUpdate(script, state) },
+                                ) { Text("更新到 ${state.meta.version}") }
+                            } else {
+                                TextButton(
+                                    onClick = { checkUpdate(script) },
+                                    enabled = state != ScriptUpdateUiState.Checking &&
+                                        state != ScriptUpdateUiState.Updating,
+                                ) { Text("检查更新") }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1423,7 +1662,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
             text = {
                 Column {
                     Text(
-                        "填脚本文件的下载地址。只导入你信得过的脚本。",
+                        "填脚本文件的下载地址，只支持 https。下载后会先让你确认再装。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1447,20 +1686,25 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                             toast("演示模式，不真的导入")
                             return@TextButton
                         }
+                        if (!isHttpsScriptUrl(url)) {
+                            toast("只支持 https 链接，http 的不安全，没敢下")
+                            return@TextButton
+                        }
                         importing = true
                         scope.launch {
-                            val code = withContext(Dispatchers.IO) {
-                                runCatching { fetchScriptText(url) }.getOrNull()
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { fetchHttpsText(url) }
                             }
                             importing = false
-                            if (code.isNullOrBlank()) {
-                                toast("下载不到这个脚本，检查一下网址")
-                            } else {
-                                importCode(code)
-                            }
+                            result.fold(
+                                onSuccess = { code -> requestInstall(code) },
+                                onFailure = { e ->
+                                    toast(e.message ?: "下载不到这个脚本，检查一下网址")
+                                },
+                            )
                         }
                     },
-                ) { Text("下载并导入") }
+                ) { Text("下载") }
             },
             dismissButton = {
                 TextButton(onClick = { showUrl = false }) { Text("取消") }
@@ -1478,7 +1722,17 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                         if (script.meta.version.isNotEmpty()) {
                             "版本 ${script.meta.version}"
                         } else "",
+                        if (script.meta.author.isNotEmpty()) {
+                            "作者 ${script.meta.author}"
+                        } else "",
                         script.meta.description,
+                        when {
+                            script.meta.effectiveUpdateUrl.isEmpty() ->
+                                "没有更新地址，不能联网更新"
+                            !isHttpsScriptUrl(script.meta.effectiveUpdateUrl) ->
+                                "更新地址不是 https，不能联网更新"
+                            else -> "能联网检查更新"
+                        },
                         (script.meta.matches + script.meta.includes)
                             .map { plainScriptSiteText(it) }
                             .distinct()
@@ -1539,23 +1793,95 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
             },
         )
     }
-}
 
-private fun fetchScriptText(url: String): String {
-    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15_000
-        readTimeout = 30_000
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36")
+    if (showOnline) {
+        OnlineScriptDialog(
+            demo = demo,
+            onDismiss = { showOnline = false },
+            onDownloaded = { code, author ->
+                showOnline = false
+                requestInstall(code, author)
+            },
+        )
     }
-    try {
-        if (conn.responseCode !in 200..299) {
-            throw IllegalStateException("HTTP ${conn.responseCode}")
+
+    // 安装确认：在线库和贴链接下载的脚本都先过这一关
+    pendingInstall?.let { pending ->
+        val meta = pending.meta
+        val already = scripts.firstOrNull {
+            it.meta.name == meta.name && it.meta.namespace == meta.namespace
         }
-        val bytes = conn.inputStream.use { it.readBytes() }
-        if (bytes.size > 3 * 1024 * 1024) throw IllegalStateException("脚本太大")
-        return String(bytes, Charsets.UTF_8)
-    } finally {
-        conn.disconnect()
+        val sites = (meta.matches + meta.includes)
+            .map { plainScriptSiteText(it) }
+            .distinct()
+        AlertDialog(
+            onDismissRequest = { pendingInstall = null },
+            title = { Text("安装这个脚本？") },
+            text = {
+                Column(
+                    Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        meta.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    val author = meta.author.ifEmpty { pending.sourceAuthor }
+                    val lines = listOf(
+                        if (author.isNotEmpty()) "作者 $author" else "",
+                        if (meta.version.isNotEmpty()) "版本 ${meta.version}" else "",
+                        meta.description,
+                        if (already != null) {
+                            "你已经装过同名脚本（版本 ${already.meta.version.ifEmpty { "未知" }}），" +
+                                "装了会替换掉旧的，开关状态不变"
+                        } else {
+                            ""
+                        },
+                    ).filter { it.isNotEmpty() }
+                    if (lines.isNotEmpty()) {
+                        Text(
+                            lines.joinToString("\n"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    Text(
+                        "会在这些网页上运行：",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        if (sites.isEmpty()) {
+                            "所有网页"
+                        } else {
+                            sites.joinToString("\n")
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "脚本能在网页里做很多事，只装你信得过的。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingInstall = null
+                        importCode(pending.code)
+                    },
+                ) { Text(if (already != null) "替换安装" else "安装") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingInstall = null }) { Text("取消") }
+            },
+        )
     }
 }

@@ -751,7 +751,7 @@ private fun PrivacySettings(activity: MainActivity, store: Store) {
         SectionLabel("隐私空间")
         Spacer(Modifier.height(4.dp))
         Text(
-            "在视频页里，文件加密隐藏。忘记密码找不回来，请记好。",
+            "在视频页里，文件加密存放在下载/随播，卸载重装输密码能认领回来。忘记密码找不回来，请记好。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -784,37 +784,73 @@ private fun AboutSettings() {
             context.packageManager
                 .getPackageInfo(context.packageName, 0)
                 .versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.3.0"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.5.0"
     }
-    SettingCard(0) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Surface(
-                modifier = Modifier.size(42.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = Color.White,
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(AppIcons.Play, contentDescription = null, Modifier.size(23.dp))
-                }
-            }
-            Spacer(Modifier.width(10.dp))
-            Column {
-                Text("随播", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "版本 $versionName",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    // 顶部：图标 + 名字 + 版本（跟随备关于页一样的版式）
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Surface(
+            shape = androidx.compose.foundation.shape.CircleShape,
+            color = MaterialTheme.colorScheme.primary,
+            contentColor = Color.White,
+            modifier = Modifier.size(88.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    AppIcons.Play,
+                    contentDescription = null,
+                    Modifier.size(44.dp),
                 )
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "随播",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "版本 $versionName",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "作者 itttmai",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
         Text(
             "本地播放，没有账号和广告。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(4.dp))
+    }
+    Spacer(Modifier.height(16.dp))
+    SettingCard(0) {
+        SectionLabel("功能")
+        Spacer(Modifier.height(8.dp))
+        AboutRow("视频", "本地播放、隐私空间、字幕、投屏")
+        AboutRow("音乐", "本地播放、歌单、歌词、均衡器")
+        AboutRow("下载", "排队、断点续传、进度上流体云")
+        AboutRow("浏览器", "资源嗅探、油猴脚本")
+    }
+    Spacer(Modifier.height(12.dp))
+    SettingCard(1) {
+        SectionLabel("开源声明")
+        Spacer(Modifier.height(8.dp))
+        AboutRow("FFmpeg 软解", "nextlib-media3ext · GPL-3.0")
+        AboutRow("播放与界面", "Media3 / Compose · Apache-2.0")
+        AboutRow("压缩包处理", "Commons Compress · Apache-2.0")
+    }
+    Spacer(Modifier.height(12.dp))
+    SettingCard(2) {
+        SectionLabel("其他")
+        Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = {
                 crashLog = CrashLog.read(context)
@@ -865,6 +901,18 @@ private fun AboutSettings() {
                     TextButton(onClick = { showCrashLog = false }) { Text("关闭") }
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun AboutRow(title: String, subtitle: String) {
+    Column(Modifier.padding(vertical = 5.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }

@@ -30,6 +30,7 @@ fun queryMediaStoreVideos(context: Context): List<VideoItem> {
         MediaStore.Video.Media.WIDTH,
         MediaStore.Video.Media.HEIGHT,
         MediaStore.Video.Media.DATE_ADDED,
+        MediaStore.Video.Media.DATE_MODIFIED,
         MediaStore.Video.Media.MIME_TYPE,
         MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
     )
@@ -55,6 +56,7 @@ fun queryMediaStoreVideos(context: Context): List<VideoItem> {
             val wIdx = cursor.getColumnIndex(MediaStore.Video.Media.WIDTH)
             val hIdx = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
             val dateIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
+            val modifiedIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
             val mimeIdx = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
             val bucketIdx = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
             val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -93,6 +95,7 @@ fun queryMediaStoreVideos(context: Context): List<VideoItem> {
                     dateAddedSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L,
                     mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else "",
                     filePath = dataPath,
+                    dateModifiedSec = if (modifiedIdx >= 0) cursor.getLong(modifiedIdx) else 0L,
                 )
             }
         }
@@ -116,6 +119,8 @@ fun scanTreeVideos(context: Context, treeUri: Uri): List<VideoItem> {
             if (child.isDirectory) {
                 stack.add(child to "$path/$name")
             } else if (child.isFile && isVideoFile(name, child.type ?: "")) {
+                val modifiedSec =
+                    runCatching { child.lastModified() / 1000 }.getOrDefault(0L)
                 result += VideoItem(
                     id = child.uri.toString(),
                     uriString = child.uri.toString(),
@@ -126,8 +131,9 @@ fun scanTreeVideos(context: Context, treeUri: Uri): List<VideoItem> {
                     sizeBytes = runCatching { child.length() }.getOrDefault(0L),
                     width = 0,
                     height = 0,
-                    dateAddedSec = runCatching { child.lastModified() / 1000 }.getOrDefault(0L),
+                    dateAddedSec = modifiedSec,
                     mimeType = child.type ?: "",
+                    dateModifiedSec = modifiedSec,
                 )
             }
         }
@@ -178,6 +184,9 @@ fun querySingleVideo(context: Context, uri: Uri): VideoItem {
         dateAddedSec = System.currentTimeMillis() / 1000,
         mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "",
         filePath = if (uri.scheme == "file") uri.path ?: "" else "",
+        dateModifiedSec = if (uri.scheme == "file") {
+            runCatching { File(uri.path ?: "").lastModified() / 1000 }.getOrDefault(0L)
+        } else 0L,
     )
 }
 
@@ -224,11 +233,26 @@ fun findSameNameSubtitleUri(item: VideoItem): Uri? {
 }
 
 /**
- * 封面缓存（v1.3.0 提速）：
- * - 内存 LruCache：按 uri + 大小档位 + 是否模糊 做 key，命中直接显示、不闪占位；
+ * 封面加载（提速版）：
+ * - 内存 LruCache：按 uri + 大小档位 + 是否模糊 + 文件大小/修改时间做 key，
+ *   命中直接显示、不闪占位；命中路径只查表，不再逐张做黑场检测（黑场在
+ *   生产封面时就拦掉了，进缓存的一定不是黑的）；
  * - 磁盘缓存：cacheDir/covers，下采样后存 jpeg，下次打开 App 不用重新抽帧；
- * - 模糊模式只把模糊版落盘，生成模糊版时顺手删掉同视频的清晰版磁盘缓存；
- * - 隐私空间（vault://）、演示数据、网络地址一律不落盘。
+ *   写盘改异步单线程，不挡封面显示；旧版（v2 key / 旧档位）的磁盘封面
+ *   仍能读到并迁移，不会因为升级把缓存全废掉重抽一遍；
+ * - 全局有界并发：最多 6 路同时加载，预取最多占 3 路，可见行永远有
+ *   自己的车道；同 key 只加载一次（可见行和预取撞车时合并，并把排队中
+ *   的预取任务提成可见优先级）；滚出屏幕且还没开始的任务直接取消，
+ *   不越积越多（旧版每批预取新建一个 Semaphore，滚动时并发无上限叠加，
+ *   可见封面反而被预取挤得排不上队，这是之前慢的主要原因之一）；
+ * - 失败/全黑场记负缓存（60 秒）：滚回来不再重复抽帧试错；
+ * - 系统缩略图优先（API 29+ loadThumbnail，旧版 MediaStore Thumbnails），
+ *   取不到/是黑场才自己多时间点抽帧兜底，且抽的是目标尺寸的缩放帧，
+ *   不再把整帧原图（4K/1080p）解出来再缩小；
+ * - 模糊模式只把模糊版落盘，生成模糊版时顺手删掉同视频的清晰版磁盘
+ *   缓存，内存里也不留清晰版副本（省一半内存，能多缓存一倍封面）；
+ * - 隐私空间（vault://）、演示数据、网络地址一律不落盘，空间封面走
+ *   Vault 自己的内存缓存，这里不碰。
  */
 object ThumbnailCache {
     private val cache = object : LruCache<String, Bitmap>(
@@ -255,19 +279,49 @@ object DemoThumbs {
     val map = mutableMapOf<String, Bitmap>()
 }
 
-/** 封面宽度分档：列表行/文件夹用小档，网格/继续观看用大档，避免同图存很多份。 */
+/**
+ * 封面宽度分档：档位故意粗（列表类统一 320、网格 512），
+ * 同一视频在列表/文件夹/继续观看/播放列表/下载页共用同一份缓存，
+ * 不因为各页面显示宽差几十像素就重复抽帧、存多份。调用方传
+ * 显示 dp × 密度换算的像素，这里就近归档。
+ */
 fun coverWidthBucket(targetWidthPx: Int): Int = when {
     targetWidthPx <= 256 -> 256
-    targetWidthPx <= 384 -> 384
-    else -> 512
+    targetWidthPx <= 400 -> 320
+    targetWidthPx <= 640 -> 512
+    else -> 640
 }
 
+private val coverBuckets = listOf(256, 320, 384, 512, 640)
+
+/** 模糊封面实际存的宽度：本来就看不清，存一半宽足够，内存/磁盘都省。 */
+internal fun blurredCoverWidth(bucket: Int): Int = (bucket / 2).coerceIn(96, 256)
+
+/**
+ * 封面缓存 key：档位 + 是否模糊 + uri + 文件大小 + 修改时间。
+ * 时长不进 key：下载成品/旧记录时长常是 0，带上时长会和资料库里同一
+ * 视频算出两个 key，白白重复抽帧。文件被替换时大小/修改时间会变，
+ * 旧封面自动失效。
+ */
+internal fun coverCacheKey(
+    uriString: String,
+    sizeBytes: Long,
+    dateModifiedSec: Long,
+    bucket: Int,
+    blurred: Boolean,
+): String =
+    "cover-v3|$bucket|${if (blurred) "blur" else "clear"}|$uriString" +
+        "|$sizeBytes|$dateModifiedSec"
+
 private fun coverMemoryKey(item: VideoItem, bucket: Int, blurred: Boolean): String =
-    // v2：旧版本会把黑场帧缓存下来，换 key 后旧黑封面不再命中，会重新多时间点取帧。
+    coverCacheKey(item.uriString, item.sizeBytes, item.dateModifiedSec, bucket, blurred)
+
+/** 旧版 v2 key（只用于读旧磁盘缓存迁移，不再写入）。 */
+private fun legacyCoverKey(item: VideoItem, bucket: Int, blurred: Boolean): String =
     "cover-v2|$bucket|${if (blurred) "blur" else "clear"}|${item.uriString}" +
         "|${item.sizeBytes}|${item.durationMs}"
 
-/** 取帧候选时间（微秒）：避开片头黑场，多试几个位置。 */
+/** 取帧候选时间（微秒）：避开片头黑场，多试几个位置。只在兜底抽帧时用。 */
 internal fun coverCandidateTimesUs(durationMs: Long): List<Long> {
     if (durationMs <= 0) {
         return listOf(1_000L, 3_000L, 5_000L, 8_000L).map { it * 1_000L }
@@ -322,10 +376,36 @@ internal fun isNearBlackBitmap(bitmap: Bitmap): Boolean = runCatching {
     result
 }.getOrDefault(false)
 
-/** 从已打开的 retriever 多时间点取帧；全是黑场就返回 null，界面显示暗色占位。 */
+/**
+ * 兜底抽帧的目标尺寸：按视频宽高比把长边压到档位宽。
+ * 宽高未知返回 null（调用方退回整帧抽取再缩小）。
+ */
+internal fun scaledFrameSize(
+    videoWidth: Int,
+    videoHeight: Int,
+    bucket: Int,
+): Pair<Int, Int>? {
+    if (videoWidth <= 0 || videoHeight <= 0 || bucket <= 0) return null
+    if (videoWidth >= videoHeight) {
+        val h = (bucket.toLong() * videoHeight / videoWidth).toInt().coerceAtLeast(1)
+        return bucket to h
+    }
+    // 竖屏：封面按宽裁剪显示，宽度给足档位、高按比例（上限 16:9 的反比），
+    // 抽完再居中裁成 16:9 存，不把用不到的上下部分也存进缓存
+    return bucket to (bucket.toLong() * videoHeight / videoWidth)
+        .toInt().coerceIn(1, bucket * 16 / 9)
+}
+
+/**
+ * 从已打开的 retriever 多时间点取帧；全是黑场就返回 null，界面显示暗色占位。
+ * targetWidthPx>0 且知道视频宽高时抽缩放帧，不解整帧原图。
+ */
 internal fun extractNonBlackFrame(
     retriever: MediaMetadataRetriever,
     durationMs: Long,
+    targetWidthPx: Int = 0,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
 ): Bitmap? {
     val duration = if (durationMs > 0) {
         durationMs
@@ -333,26 +413,27 @@ internal fun extractNonBlackFrame(
         retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull() ?: 0L
     }
+    val scaled = scaledFrameSize(videoWidth, videoHeight, targetWidthPx)
     for (timeUs in coverCandidateTimesUs(duration)) {
         val frame = runCatching {
-            retriever.getFrameAtTime(
-                timeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            )
+            if (scaled != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    scaled.first,
+                    scaled.second,
+                )
+            } else {
+                retriever.getFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                )
+            }
         }.getOrNull() ?: continue
         if (!isNearBlackBitmap(frame)) return frame
         frame.recycle()
     }
     return null
-}
-
-private fun cachedCover(key: String): Bitmap? {
-    val bitmap = ThumbnailCache.get(key) ?: return null
-    if (isNearBlackBitmap(bitmap)) {
-        ThumbnailCache.remove(key)
-        return null
-    }
-    return bitmap
 }
 
 /** 只有本机文件封面才落盘；隐私空间/演示/网络的不存。 */
@@ -362,14 +443,16 @@ private fun coverDiskCacheable(item: VideoItem): Boolean {
     return uri.startsWith("content://") || uri.startsWith("file://")
 }
 
-private fun coverDiskFile(context: Context, item: VideoItem, bucket: Int, blurred: Boolean): File {
+private fun coverDiskFileForKey(context: Context, key: String, blurred: Boolean): File {
     val dir = File(context.applicationContext.cacheDir, "covers")
-    val raw = coverMemoryKey(item, bucket, blurred)
     val hash = MessageDigest.getInstance("SHA-256")
-        .digest(raw.toByteArray(Charsets.UTF_8))
+        .digest(key.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
     return File(dir, "${if (blurred) "blur" else "clear"}-$hash.jpg")
 }
+
+private fun coverDiskFile(context: Context, item: VideoItem, bucket: Int, blurred: Boolean): File =
+    coverDiskFileForKey(context, coverMemoryKey(item, bucket, blurred), blurred)
 
 /** 切到模糊/隐藏封面时清掉磁盘上的清晰版封面（模糊版保留）。 */
 fun clearClearCoverDiskCache(context: Context) {
@@ -383,7 +466,7 @@ fun clearClearCoverDiskCache(context: Context) {
 
 private val coverWriteCounter = AtomicInteger(0)
 
-/** 磁盘缓存上限约 64MB / 700 张，超了删最旧的；每写 50 张才检查一次，不拖慢滑动。 */
+/** 磁盘缓存上限约 64MB / 700 张，超了删最旧的；每写 50 张才检查一次。 */
 private fun pruneCoverDiskCache(dir: File) {
     if (coverWriteCounter.incrementAndGet() % 50 != 0) return
     runCatching {
@@ -416,17 +499,274 @@ private fun writeCoverDiskCache(file: File, bitmap: Bitmap) {
     }
 }
 
-private fun readCoverDiskCache(file: File): Bitmap? {
+/**
+ * 写盘走单独的低优先级单线程：封面先显示，jpeg 编码/落盘在后面慢慢做，
+ * 不再挡在显示前面。队列里同文件重复写无害（后写覆盖）。
+ */
+private val coverDiskWriter = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    Thread(r, "cover-disk-writer").apply {
+        isDaemon = true
+        priority = Thread.MIN_PRIORITY + 1
+    }
+}
+
+private fun writeCoverDiskCacheAsync(file: File, bitmap: Bitmap) {
+    runCatching { coverDiskWriter.execute { writeCoverDiskCache(file, bitmap) } }
+}
+
+/** 按目标宽下采样解码磁盘封面（旧档位的大图不整张解出来）。 */
+private fun readCoverDiskCache(file: File, maxWidth: Int): Bitmap? {
     if (!file.isFile || file.length() <= 0) return null
-    val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-    if (bmp == null || isNearBlackBitmap(bmp)) {
-        // 旧黑场封面直接删掉，重新多时间点取帧；取不到就显示暗色占位，不再纯黑。
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
         runCatching { file.delete() }
         return null
     }
-    // 命中也更新时间，常用的不容易被清掉
-    runCatching { file.setLastModified(System.currentTimeMillis()) }
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxWidth) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = runCatching {
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+    }.getOrNull()
+    if (decoded == null || isNearBlackBitmap(decoded)) {
+        // 坏文件/旧黑场封面直接删掉，重新取帧；取不到就显示暗色占位，不再纯黑。
+        decoded?.recycle()
+        runCatching { file.delete() }
+        return null
+    }
+    val bmp = if (decoded.width > maxWidth) scaleDown(decoded, maxWidth) else decoded
+    // 命中更新时间（一天最多写一次元数据，不给每次命中加磁盘写），
+    // 常用的不容易被清掉
+    if (System.currentTimeMillis() - file.lastModified() > 24L * 60 * 60 * 1000) {
+        runCatching { file.setLastModified(System.currentTimeMillis()) }
+    }
     return bmp
+}
+
+/**
+ * 读磁盘封面：先新 key， miss 了再找旧版 v2 key 的各档位文件，
+ * 读到就异步迁移写一份新 key，下次直接命中。升级不废缓存。
+ */
+private fun readCoverDiskCacheWithLegacy(
+    context: Context,
+    item: VideoItem,
+    bucket: Int,
+    blurred: Boolean,
+    maxWidth: Int,
+): Bitmap? {
+    val file = coverDiskFile(context, item, bucket, blurred)
+    readCoverDiskCache(file, maxWidth)?.let { return it }
+    for (legacyBucket in listOf(bucket, 384, 512, 256).distinct()) {
+        val legacyFile = coverDiskFileForKey(
+            context, legacyCoverKey(item, legacyBucket, blurred), blurred,
+        )
+        if (legacyFile == file) continue
+        val bmp = readCoverDiskCache(legacyFile, maxWidth) ?: continue
+        writeCoverDiskCacheAsync(file, bmp)
+        return bmp
+    }
+    return null
+}
+
+// ---------- 有界并发 + 可见优先 + 去重/取消 ----------
+
+enum class CoverPriority { VISIBLE, PREFETCH }
+
+/**
+ * 封面加载调度器（纯逻辑，不依赖 Android，可单测）：
+ * - 最多 maxParallel 路同时跑，预取最多占 prefetchCap 路，
+ *   可见任务永远有预留车道，不会被预取挤住；
+ * - 同 key 只跑一次，后来者等同一结果；可见请求撞上排队中的预取
+ *   任务时把它的优先级提上去；
+ * - 等待者全走光（滚出屏幕/预取批次被取消）且任务还没开始时，
+ *   任务直接取消不跑；已经在跑的让它跑完填缓存（路数有界，不堆积）。
+ */
+internal class CoverLoadGate<T>(
+    private val maxParallel: Int = 6,
+    private val prefetchCap: Int = 3,
+) {
+    internal inner class Task(
+        val key: String,
+        var priority: CoverPriority,
+        val seq: Long,
+        val loader: () -> T?,
+    ) {
+        val deferred = kotlinx.coroutines.CompletableDeferred<T?>()
+        var waiters = 0
+        var started = false
+        var done = false
+    }
+
+    private val lock = Object()
+    private val queue = ArrayDeque<Task>()
+    private val inFlight = HashMap<String, Task>()
+    private var running = 0
+    private var runningPrefetch = 0
+    private var nextSeq = 0L
+    private var workersStarted = false
+
+    /** 提交或加入同 key 的已有任务；调用方必须随后 awaitTask（配对增减等待者）。 */
+    fun submit(key: String, priority: CoverPriority, loader: () -> T?): Task {
+        synchronized(lock) {
+            ensureWorkersLocked()
+            val existing = inFlight[key]
+            if (existing != null && !existing.done) {
+                existing.waiters++
+                if (priority == CoverPriority.VISIBLE &&
+                    existing.priority == CoverPriority.PREFETCH && !existing.started
+                ) {
+                    existing.priority = CoverPriority.VISIBLE
+                    lock.notifyAll()
+                }
+                return existing
+            }
+            val task = Task(key, priority, nextSeq++, loader)
+            task.waiters = 1
+            inFlight[key] = task
+            queue.addLast(task)
+            lock.notifyAll()
+            return task
+        }
+    }
+
+    suspend fun awaitTask(task: Task): T? {
+        try {
+            return task.deferred.await()
+        } finally {
+            releaseWaiter(task)
+        }
+    }
+
+    /** 等待者离开：没人等且还没开始跑的任务取消掉，不白干活。 */
+    fun releaseWaiter(task: Task) {
+        synchronized(lock) {
+            task.waiters--
+            if (task.waiters <= 0 && !task.started && !task.done) {
+                task.done = true
+                queue.remove(task)
+                if (inFlight[task.key] === task) inFlight.remove(task.key)
+                task.deferred.complete(null)
+                lock.notifyAll()
+            }
+        }
+    }
+
+    private fun ensureWorkersLocked() {
+        if (workersStarted) return
+        workersStarted = true
+        repeat(maxParallel) { index ->
+            Thread({ workerLoop() }, "cover-load-$index").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun workerLoop() {
+        while (true) {
+            val task: Task
+            synchronized(lock) {
+                while (true) {
+                    val next = pickNextLocked()
+                    if (next != null) {
+                        task = next
+                        break
+                    }
+                    lock.wait()
+                }
+                queue.remove(task)
+                task.started = true
+                running++
+                if (task.priority == CoverPriority.PREFETCH) runningPrefetch++
+            }
+            val result = runCatching { task.loader() }.getOrNull()
+            synchronized(lock) {
+                running--
+                if (task.priority == CoverPriority.PREFETCH) runningPrefetch--
+                task.done = true
+                if (inFlight[task.key] === task) inFlight.remove(task.key)
+                lock.notifyAll()
+            }
+            task.deferred.complete(result)
+        }
+    }
+
+    /**
+     * 选下一个任务：可见优先（同级先来先跑）；预取在跑的达到上限时
+     * 不再启动新预取，空车道留给随时可能来的可见行。
+     */
+    private fun pickNextLocked(): Task? {
+        var bestVisible: Task? = null
+        var bestPrefetch: Task? = null
+        for (task in queue) {
+            if (task.done) continue
+            when (task.priority) {
+                CoverPriority.VISIBLE ->
+                    if (bestVisible == null || task.seq < bestVisible.seq) bestVisible = task
+                CoverPriority.PREFETCH ->
+                    if (bestPrefetch == null || task.seq < bestPrefetch.seq) bestPrefetch = task
+            }
+        }
+        if (bestVisible != null) return bestVisible
+        if (bestPrefetch != null && runningPrefetch < prefetchCap) return bestPrefetch
+        return null
+    }
+}
+
+/**
+ * 失败负缓存：抽不到/全黑场的封面记一段时间，滚动回来不重复试错抽帧。
+ * 过期后下次再试（文件后来被系统扫到、瞬时读失败等情况能自愈）。
+ */
+internal class CoverNegativeCache(
+    private val ttlMs: Long = 60_000L,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
+    private val failedAt = ConcurrentHashMap<String, Long>()
+
+    fun isFailed(key: String): Boolean {
+        val at = failedAt[key] ?: return false
+        if (clock() - at >= ttlMs) {
+            failedAt.remove(key, at)
+            return false
+        }
+        return true
+    }
+
+    fun markFailed(key: String) {
+        // 顺手清掉过期的，免得表无限长
+        if (failedAt.size > 512) {
+            val now = clock()
+            failedAt.entries.removeIf { now - it.value >= ttlMs }
+        }
+        failedAt[key] = clock()
+    }
+
+    fun clearFailed(key: String) {
+        failedAt.remove(key)
+    }
+}
+
+private val coverGate = CoverLoadGate<Bitmap>(maxParallel = 6, prefetchCap = 3)
+private val coverNegativeCache = CoverNegativeCache()
+
+/**
+ * 把一次位图加载（音乐封面/下载封面图等共用链路）也纳入同一调度：
+ * 有界并发 + 同 key 去重 + 失败负缓存。loader 在调度线程上跑。
+ */
+internal suspend fun loadBitmapCoalesced(
+    key: String,
+    priority: CoverPriority = CoverPriority.VISIBLE,
+    loader: () -> Bitmap?,
+): Bitmap? {
+    if (coverNegativeCache.isFailed(key)) return null
+    val task = coverGate.submit(key, priority) {
+        val result = loader()
+        if (result == null) coverNegativeCache.markFailed(key)
+        else coverNegativeCache.clearFailed(key)
+        result
+    }
+    return coverGate.awaitTask(task)
 }
 
 /** 只查内存（不读盘、不抽帧）：列表首帧能直接显示就显示，不闪占位图。 */
@@ -434,18 +774,18 @@ fun peekThumbnail(item: VideoItem, coverMode: CoverMode, targetWidthPx: Int = 38
     if (coverMode == CoverMode.HIDDEN) return null
     val bucket = coverWidthBucket(targetWidthPx)
     val blurred = coverMode == CoverMode.BLUR
-    cachedCover(coverMemoryKey(item, bucket, blurred))?.let { return it }
+    ThumbnailCache.get(coverMemoryKey(item, bucket, blurred))?.let { return it }
     if (!blurred) DemoThumbs.map[item.id]?.let { return it }
     return null
 }
 
-// 同一张封面只让一个线程去抽帧/读盘，其他的等它放进缓存（预取和可见项撞车时不重复干活）
-private val coverLoadLocks = ConcurrentHashMap<String, Any>()
+// 清晰版抽取的 per-key 锁：模糊/正常两种请求撞车时只抽一次
+private val clearCoverLocks = ConcurrentHashMap<String, Any>()
 
 /**
- * 加载封面：内存 -> 磁盘 -> 抽帧，结果回填两级缓存。
- * blurred=true 时只落盘模糊版，并删掉同视频清晰版的磁盘缓存。
- * 调用方保证在 IO 线程。
+ * 加载封面核心（阻塞式，只在调度线程上跑）：
+ * 内存 -> 磁盘（含旧缓存迁移）-> 系统缩略图 -> 兜底抽帧，
+ * 结果回填内存，落盘异步。blurred 时只落盘模糊版并删清晰版磁盘缓存。
  */
 private fun loadCoverBitmap(
     context: Context,
@@ -455,77 +795,132 @@ private fun loadCoverBitmap(
 ): Bitmap? {
     val bucket = coverWidthBucket(targetWidthPx)
     val key = coverMemoryKey(item, bucket, blurred)
-    cachedCover(key)?.let { return it }
+    ThumbnailCache.get(key)?.let { return it }
     if (!blurred) DemoThumbs.map[item.id]?.let { return it }
+    if (coverNegativeCache.isFailed(key)) return null
 
-    val lock = coverLoadLocks.getOrPut(key) { Any() }
-    try {
-        synchronized(lock) {
-            cachedCover(key)?.let { return it }
-            val cacheable = coverDiskCacheable(item)
-            if (cacheable) {
-                readCoverDiskCache(coverDiskFile(context, item, bucket, blurred))?.let {
-                    ThumbnailCache.put(key, it)
-                    return it
-                }
-            }
-            val result = if (blurred) {
-                // 源图只在内存里用：不写清晰版磁盘缓存
-                val src = loadClearCoverInMemory(context, item, bucket) ?: return null
-                makeBlurredCover(src, bucket)
-            } else {
-                loadClearCoverInMemory(context, item, bucket) ?: return null
-            }
-            ThumbnailCache.put(key, result)
-            if (cacheable) {
-                writeCoverDiskCache(coverDiskFile(context, item, bucket, blurred), result)
-                if (blurred) {
-                    // 模糊模式下不留清晰版在磁盘上（各档位都删）
-                    for (b in listOf(256, 384, 512)) {
-                        runCatching { coverDiskFile(context, item, b, false).delete() }
+    val cacheable = coverDiskCacheable(item)
+    val maxWidth = if (blurred) blurredCoverWidth(bucket) else bucket
+    if (cacheable) {
+        readCoverDiskCacheWithLegacy(context, item, bucket, blurred, maxWidth)?.let {
+            ThumbnailCache.put(key, it)
+            coverNegativeCache.clearFailed(key)
+            return it
+        }
+    }
+    val result = if (blurred) {
+        // 源图只在内存里用：不写清晰版磁盘缓存，模糊版做好后内存里也不留清晰版
+        val src = loadClearCoverInMemory(context, item, bucket)
+        if (src == null) {
+            null
+        } else {
+            val made = makeBlurredCover(src, bucket)
+            ThumbnailCache.remove(coverMemoryKey(item, bucket, false))
+            made
+        }
+    } else {
+        loadClearCoverInMemory(context, item, bucket)
+    }
+    if (result == null) {
+        coverNegativeCache.markFailed(key)
+        return null
+    }
+    coverNegativeCache.clearFailed(key)
+    ThumbnailCache.put(key, result)
+    if (cacheable) {
+        // 先显示再落盘：jpeg 编码不挡封面出现
+        writeCoverDiskCacheAsync(coverDiskFile(context, item, bucket, blurred), result)
+        if (blurred) {
+            // 模糊模式下不留清晰版在磁盘上（各档位 + 旧 key 都删，异步做）
+            val appContext = context.applicationContext
+            runCatching {
+                coverDiskWriter.execute {
+                    for (b in coverBuckets) {
+                        runCatching { coverDiskFile(appContext, item, b, false).delete() }
+                        runCatching {
+                            coverDiskFileForKey(
+                                appContext, legacyCoverKey(item, b, false), false,
+                            ).delete()
+                        }
                     }
                 }
             }
-            return result
         }
-    } finally {
-        coverLoadLocks.remove(key, lock)
     }
+    return result
 }
 
 /** 抽一帧清晰封面（只进内存缓存，不落盘；落盘由 loadCoverBitmap 决定）。 */
 private fun loadClearCoverInMemory(context: Context, item: VideoItem, bucket: Int): Bitmap? {
     val clearKey = coverMemoryKey(item, bucket, false)
-    cachedCover(clearKey)?.let { return it }
+    ThumbnailCache.get(clearKey)?.let { return it }
     DemoThumbs.map[item.id]?.let { return it }
-    val uri = Uri.parse(item.uriString)
-    var bitmap: Bitmap? = null
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-        (uri.scheme == "content" || uri.scheme == "file")
-    ) {
-        val systemThumb = runCatching {
-            context.contentResolver.loadThumbnail(uri, Size(bucket, bucket * 9 / 16), null)
-        }.getOrNull()
-        if (systemThumb != null && !isNearBlackBitmap(systemThumb)) {
-            bitmap = systemThumb
-        } else {
-            // 系统缩略图是黑场时不能直接用，继续自己多时间点抽帧。
-            systemThumb?.recycle()
+    val lock = clearCoverLocks.getOrPut(clearKey) { Any() }
+    try {
+        synchronized(lock) {
+            ThumbnailCache.get(clearKey)?.let { return it }
+            var bitmap = loadSystemThumbnail(context, item, bucket)
+            if (bitmap == null) {
+                bitmap = extractCoverFrame(context, item, bucket)
+            }
+            if (bitmap != null) bitmap = cropCoverTo16x9(bitmap)
+            if (bitmap != null && bitmap.width > bucket) bitmap = scaleDown(bitmap, bucket)
+            if (bitmap != null) ThumbnailCache.put(clearKey, bitmap)
+            return bitmap
         }
+    } finally {
+        clearCoverLocks.remove(clearKey, lock)
     }
-    if (bitmap == null) {
-        bitmap = extractCoverFrame(context, item)
-    }
-    if (bitmap != null && bitmap.width > bucket) bitmap = scaleDown(bitmap, bucket)
-    if (bitmap != null) ThumbnailCache.put(clearKey, bitmap)
-    return bitmap
 }
 
 /**
- * 自己抽帧：优先真实文件路径，其次 content/file 地址，最后网络地址。
+ * 系统缩略图优先：系统媒体库通常已经备好，拿来就能用，
+ * 比自己开 retriever 抽帧快得多。黑场缩略图不用，交给兜底抽帧。
+ */
+private fun loadSystemThumbnail(context: Context, item: VideoItem, bucket: Int): Bitmap? {
+    val uri = Uri.parse(item.uriString)
+    if (uri.scheme != "content" && uri.scheme != "file") return null
+    var bitmap: Bitmap? = null
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        bitmap = runCatching {
+            context.contentResolver.loadThumbnail(
+                uri, Size(bucket, bucket * 9 / 16), null,
+            )
+        }.getOrNull()
+    } else {
+        // Android 10 以前：MediaStore 缩略图表（只有媒体库视频有）
+        val mediaId = mediaStoreVideoId(item.uriString)
+        if (mediaId != null) {
+            @Suppress("DEPRECATION")
+            bitmap = runCatching {
+                MediaStore.Video.Thumbnails.getThumbnail(
+                    context.contentResolver,
+                    mediaId,
+                    MediaStore.Video.Thumbnails.MINI_KIND,
+                    null,
+                )
+            }.getOrNull()
+        }
+    }
+    if (bitmap != null && isNearBlackBitmap(bitmap)) {
+        bitmap.recycle()
+        return null
+    }
+    return bitmap
+}
+
+/** 从 content://media/.../video/media/<id> 里取媒体库 id；不是这种地址返回 null。 */
+internal fun mediaStoreVideoId(uriString: String): Long? {
+    if (!uriString.startsWith("content://media/")) return null
+    if (!uriString.contains("/video/")) return null
+    return uriString.substringAfterLast('/').substringBefore('?').toLongOrNull()
+}
+
+/**
+ * 自己抽帧兜底：优先真实文件路径，其次 content/file 地址，最后网络地址。
  * 继续观看里存的是旧记录时，文件路径/地址任一能打开就能拿到对应封面。
  */
-private fun extractCoverFrame(context: Context, item: VideoItem): Bitmap? {
+private fun extractCoverFrame(context: Context, item: VideoItem, bucket: Int): Bitmap? {
     val uri = Uri.parse(item.uriString)
     val path = item.filePath.ifBlank {
         when {
@@ -547,7 +942,12 @@ private fun extractCoverFrame(context: Context, item: VideoItem): Bitmap? {
         for (open in openers) {
             try {
                 open()
-                return extractNonBlackFrame(retriever, item.durationMs)
+                return extractNonBlackFrame(
+                    retriever, item.durationMs,
+                    targetWidthPx = bucket,
+                    videoWidth = item.width,
+                    videoHeight = item.height,
+                )
             } catch (e: Exception) {
                 // 这个来源打不开，再试下一个；已打开但全黑场则直接返回 null 显示占位。
                 continue
@@ -560,41 +960,97 @@ private fun extractCoverFrame(context: Context, item: VideoItem): Bitmap? {
 }
 
 /**
- * 真模糊：先把图缩到极小（宽 18px，细节全丢），再放大，
+ * 真模糊：先把图缩到极小（宽 18px，细节全丢），再放大到存图宽度，
  * 内容看不清，不是只盖一层半透明。结果同样进内存+磁盘缓存。
  */
 private fun makeBlurredCover(src: Bitmap, bucket: Int): Bitmap {
     val tinyW = 18
     val tinyH = (src.height * tinyW / src.width.coerceAtLeast(1)).coerceIn(6, 32)
     val tiny = Bitmap.createScaledBitmap(src, tinyW, tinyH, true)
-    val outW = bucket.coerceAtMost(384)
+    val outW = blurredCoverWidth(bucket)
     val outH = (tinyH * outW / tinyW).coerceAtMost(outW * 9 / 16).coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(tiny, outW, outH, true)
+    val out = Bitmap.createScaledBitmap(tiny, outW, outH, true)
+    if (tiny !== out) tiny.recycle()
+    return out
 }
 
-fun loadThumbnail(context: Context, item: VideoItem, targetWidthPx: Int = 384): Bitmap? =
-    loadCoverBitmap(context, item, targetWidthPx, blurred = false)
+/**
+ * 异步加载封面（列表行用）：走全局调度，可见优先、同图去重、
+ * 滚出屏幕自动取消还没开始的任务。内存命中直接返回不排队。
+ */
+suspend fun loadCoverAsync(
+    context: Context,
+    item: VideoItem,
+    coverMode: CoverMode,
+    targetWidthPx: Int = 384,
+    priority: CoverPriority = CoverPriority.VISIBLE,
+): Bitmap? {
+    if (coverMode == CoverMode.HIDDEN) return null
+    peekThumbnail(item, coverMode, targetWidthPx)?.let { return it }
+    val blurred = coverMode == CoverMode.BLUR
+    val key = coverMemoryKey(item, coverWidthBucket(targetWidthPx), blurred)
+    if (coverNegativeCache.isFailed(key)) return null
+    val appContext = context.applicationContext
+    val task = coverGate.submit(key, priority) {
+        loadCoverBitmap(appContext, item, targetWidthPx, blurred)
+    }
+    return coverGate.awaitTask(task)
+}
 
-fun blurredThumbnail(context: Context, item: VideoItem, targetWidthPx: Int = 384): Bitmap? =
-    loadCoverBitmap(context, item, targetWidthPx, blurred = true)
-
-/** 预取一批封面进缓存（调用方控制并发和线程；已在内存的直接跳过）。 */
-fun prefetchCover(context: Context, item: VideoItem, coverMode: CoverMode, targetWidthPx: Int) {
-    if (coverMode == CoverMode.HIDDEN) return
-    if (peekThumbnail(item, coverMode, targetWidthPx) != null) return
-    runCatching {
-        if (coverMode == CoverMode.BLUR) blurredThumbnail(context, item, targetWidthPx)
-        else loadThumbnail(context, item, targetWidthPx)
+/**
+ * 同步版（下载成品等已有调用方，须在后台线程调用）：
+ * 同样走全局调度有界并发，不再自己开一堆线程抽帧。
+ */
+fun loadThumbnail(context: Context, item: VideoItem, targetWidthPx: Int = 384): Bitmap? {
+    peekThumbnail(item, CoverMode.NORMAL, targetWidthPx)?.let { return it }
+    return kotlinx.coroutines.runBlocking {
+        loadCoverAsync(context, item, CoverMode.NORMAL, targetWidthPx)
     }
 }
 
+fun blurredThumbnail(context: Context, item: VideoItem, targetWidthPx: Int = 384): Bitmap? {
+    peekThumbnail(item, CoverMode.BLUR, targetWidthPx)?.let { return it }
+    return kotlinx.coroutines.runBlocking {
+        loadCoverAsync(context, item, CoverMode.BLUR, targetWidthPx)
+    }
+}
+
+/** 预取一张封面进缓存（低优先级，不抢可见行的车道；已在内存直接跳过）。 */
+suspend fun prefetchCover(
+    context: Context,
+    item: VideoItem,
+    coverMode: CoverMode,
+    targetWidthPx: Int,
+) {
+    if (coverMode == CoverMode.HIDDEN) return
+    if (peekThumbnail(item, coverMode, targetWidthPx) != null) return
+    loadCoverAsync(context, item, coverMode, targetWidthPx, CoverPriority.PREFETCH)
+}
+
 internal fun scaleCoverDown(src: Bitmap, maxWidth: Int): Bitmap = scaleDown(src, maxWidth)
+
+/**
+ * 封面都显示在 16:9 框里（ContentScale.Crop）：竖屏帧先居中裁成 16:9，
+ * 内存/磁盘里不存用不到的上下部分。横屏/接近 16:9 的原样返回。
+ */
+private fun cropCoverTo16x9(src: Bitmap): Bitmap {
+    val targetH = src.width * 9 / 16
+    if (targetH <= 0 || src.height <= targetH + 2) return src
+    val top = (src.height - targetH) / 2
+    val out = runCatching {
+        Bitmap.createBitmap(src, 0, top, src.width, targetH)
+    }.getOrNull() ?: return src
+    if (out !== src) src.recycle()
+    return out
+}
 
 private fun scaleDown(src: Bitmap, maxWidth: Int): Bitmap {
     if (src.width <= maxWidth) return src
     val ratio = maxWidth.toFloat() / src.width
     val h = (src.height * ratio).toInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(src, maxWidth, h, true)
+    val out = Bitmap.createScaledBitmap(src, maxWidth, h, true)
+    if (out !== src) src.recycle()
+    return out
 }
 
 /** 生成一张纯色渐变占位图（截图检查用）。 */

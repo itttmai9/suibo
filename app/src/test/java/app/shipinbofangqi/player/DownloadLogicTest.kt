@@ -35,6 +35,22 @@ class DownloadLogicTest {
     }
 
     @Test
+    fun pickVariant_720MissingFallsBackTo1080() {
+        // 没有720也没有更低档：选最低的更高档（1080）
+        assertEquals(1080, Parsers.pickVariant(listOf(variant(1080), variant(1440)), 720)?.height)
+        // 有更低档时优先不超过720的最高档
+        assertEquals(480, Parsers.pickVariant(listOf(variant(360), variant(480), variant(1080)), 720)?.height)
+    }
+
+    @Test
+    fun targetHeightFromQuality_mapsScriptValues() {
+        assertEquals(720, Parsers.targetHeightFromQuality("720", 0))
+        assertEquals(360, Parsers.targetHeightFromQuality("low", 0))
+        assertEquals(0, Parsers.targetHeightFromQuality("highest", 0))
+        assertEquals(720, Parsers.targetHeightFromQuality("", 720))
+    }
+
+    @Test
     fun pickVariant_emptyAndUnknownHeight() {
         assertNull(Parsers.pickVariant(emptyList(), 0))
         // 高度未知（0）时按带宽选最高的
@@ -44,6 +60,67 @@ class DownloadLogicTest {
             Parsers.Variant("c", 500, 0, 0),
         )
         assertEquals("b", Parsers.pickVariant(variants, 0)?.url)
+    }
+
+    @Test
+    fun totalEta_queuedUnknownSizeUsesAverageNotZero() {
+        // 1个下载中(剩100MB,速度10MB/s) + 149个排队大小未知：
+        // 不能只算下载中的那个报10秒，要按平均大小估排队的
+        val mb = 1024L * 1024
+        val items = mutableListOf(longArrayOf(100 * mb, 200 * mb, 0, 10 * mb))
+        val progs = mutableListOf(0.5f)
+        repeat(149) { items.add(longArrayOf(0, 0, 0, 0)); progs.add(0f) }
+        val eta = Parsers.totalEtaSeconds(items, progs)
+        assertTrue(eta > 2000)
+    }
+
+    @Test
+    fun totalEta_noBasisReturnsMinusOne() {
+        val items = listOf(longArrayOf(0, 0, 0, 1024))
+        assertEquals(-1L, Parsers.totalEtaSeconds(items, listOf(0f)))
+        assertEquals(-1L, Parsers.totalEtaSeconds(
+            listOf(longArrayOf(10, 100, 0, 0)), listOf(0.1f)))
+    }
+
+    // ---------- 重启恢复 ----------
+
+    private fun taskWith(status: TaskStatus) =
+        DownloadTask(title = status.name, page = "https://example.com/${status.name}", status = status)
+
+    @Test
+    fun resume_queuedAndInterruptedAutoResume() {
+        val tasks = TaskStatus.values().map { taskWith(it) }
+        val resumable = DownloadResume.resumable(tasks).map { it.status }
+        assertEquals(
+            listOf(TaskStatus.QUEUED, TaskStatus.PARSING, TaskStatus.DOWNLOADING),
+            resumable,
+        )
+    }
+
+    @Test
+    fun resume_manualPausedStaysPaused() {
+        // 手动暂停/已完成/失败/取消都不自动接着下，也不算中断
+        val tasks = listOf(
+            taskWith(TaskStatus.PAUSED), taskWith(TaskStatus.DONE),
+            taskWith(TaskStatus.FAILED), taskWith(TaskStatus.CANCELLED),
+        )
+        assertTrue(DownloadResume.resumable(tasks).isEmpty())
+        assertTrue(DownloadResume.interruptedIds(tasks).isEmpty())
+        assertFalse(DownloadResume.isResumable(TaskStatus.PAUSED))
+    }
+
+    @Test
+    fun resume_interruptedIdsOnlyParsingAndDownloading() {
+        val queued = taskWith(TaskStatus.QUEUED)
+        val parsing = taskWith(TaskStatus.PARSING)
+        val downloading = taskWith(TaskStatus.DOWNLOADING)
+        val paused = taskWith(TaskStatus.PAUSED)
+        assertEquals(
+            listOf(parsing.id, downloading.id),
+            DownloadResume.interruptedIds(listOf(queued, parsing, downloading, paused)),
+        )
+        assertTrue(DownloadResume.interruptedIds(emptyList()).isEmpty())
+        assertTrue(DownloadResume.resumable(emptyList()).isEmpty())
     }
 
     // ---------- m3u8 解析 ----------

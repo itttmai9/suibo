@@ -49,6 +49,8 @@ data class DownloadTask(
     var fileName: String = "",
     // 下载完直接存入隐私空间（构造传参/copy/直接赋值都支持）；通知和列表不显示真实标题
     var saveToVault: Boolean = false,
+    // 目标清晰度高度：0=最高，720=优先720p没有就1080/最低更高档，360=低清
+    var targetHeight: Int = 0,
 ) {
     /** 列表里显示的标题：优先标题，其次文件名，最后链接里的文件名，不显示一长串网址。 */
     fun displayTitle(): String {
@@ -77,6 +79,7 @@ data class DownloadTask(
         put("referer", referer); put("cookie", cookie)
         put("savedUri", savedUri); put("fileName", fileName)
         put("saveToVault", saveToVault)
+        put("targetHeight", targetHeight)
     }
 
     companion object {
@@ -105,8 +108,30 @@ data class DownloadTask(
             savedUri = o.optString("savedUri"),
             fileName = o.optString("fileName"),
             saveToVault = o.optBoolean("saveToVault", false),
+            targetHeight = o.optInt("targetHeight", 0),
         )
     }
+}
+
+/**
+ * 重启恢复判定（纯逻辑，单测覆盖）：
+ * 等待中（QUEUED）和上次下载中断（PARSING/DOWNLOADING）的任务自动接着下；
+ * 用户手动暂停（PAUSED）保持暂停，已完成/失败/取消不碰。
+ */
+object DownloadResume {
+    fun isResumable(status: TaskStatus): Boolean =
+        status == TaskStatus.QUEUED ||
+            status == TaskStatus.PARSING ||
+            status == TaskStatus.DOWNLOADING
+
+    fun resumable(tasks: List<DownloadTask>): List<DownloadTask> =
+        tasks.filter { isResumable(it.status) }
+
+    /** 上次进程被杀时正在跑的任务 id，恢复时回队列断点续传。 */
+    fun interruptedIds(tasks: List<DownloadTask>): List<String> =
+        tasks.filter {
+            it.status == TaskStatus.PARSING || it.status == TaskStatus.DOWNLOADING
+        }.map { it.id }
 }
 
 /** 任务仓库：内存 StateFlow + 文件持久化，重启不丢。 */
@@ -126,11 +151,11 @@ object TaskStore {
             runCatching {
                 val arr = JSONArray(f.readText())
                 val list = (0 until arr.length()).map { DownloadTask.fromJson(arr.getJSONObject(it)) }
-                // 上次没下完的，重启后回到等待队列（分片还在，可续传）
+                // 上次没下完的，重启后回到等待队列（分片还在，可续传）；
+                // 手动暂停的保持暂停
+                val interrupted = DownloadResume.interruptedIds(list).toSet()
                 list.forEach {
-                    if (it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.PARSING) {
-                        it.status = TaskStatus.QUEUED
-                    }
+                    if (it.id in interrupted) it.status = TaskStatus.QUEUED
                     it.speedBps = 0
                 }
                 _tasks.value = list
@@ -236,6 +261,26 @@ object TaskStore {
     }
 
     fun byId(id: String): DownloadTask? = _tasks.value.firstOrNull { it.id == id }
+
+    /** 有没有需要自动接着下的任务（等待中或上次中断的）。 */
+    fun hasResumable(): Boolean =
+        _tasks.value.any { DownloadResume.isResumable(it.status) }
+
+    /**
+     * 把中断的任务（解析中/下载中但已无线程在跑）打回等待队列，返回个数。
+     * 服务在同进程内被销毁重建时 TaskStore 不会重新读文件，靠这个兜底；
+     * 手动暂停的不动。
+     */
+    @Synchronized
+    fun requeueInterrupted(): Int {
+        val ids = DownloadResume.interruptedIds(_tasks.value).toSet()
+        if (ids.isEmpty()) return 0
+        _tasks.value = _tasks.value.map {
+            if (it.id in ids) it.copy(status = TaskStatus.QUEUED, speedBps = 0) else it
+        }
+        persist()
+        return ids.size
+    }
 
     @Synchronized
     fun persist() {

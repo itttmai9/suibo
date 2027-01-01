@@ -17,6 +17,9 @@ data class VideoItem(
     val dateAddedSec: Long,
     val mimeType: String = "",
     val filePath: String = "",    // 能拿到真实路径时填，用于找同名字幕
+    // 文件修改时间（秒）：封面缓存键的一部分，文件被替换/改动后旧封面自动失效。
+    // 拿不到时为 0（旧记录/下载成品），缓存键退化为 uri+大小。
+    val dateModifiedSec: Long = 0L,
 )
 
 data class ProgressRecord(

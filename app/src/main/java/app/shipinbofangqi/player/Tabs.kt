@@ -67,7 +67,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,25 +75,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -106,51 +103,42 @@ fun CoverImage(
     modifier: Modifier = Modifier,
     // 封面底部要叠进度条时，时长角标抬高一点，别被进度条压住
     reserveBottomSpace: Boolean = false,
-    // 列表快速滑动中先不抽帧（占位），停下来再加载，滑动更跟手
-    deferLoad: Boolean = false,
-    // 需要的封面宽度（像素），决定缓存档位：行小、网格大
+    // 需要的封面宽度（像素，调用方按显示 dp × 密度传），决定缓存档位
     targetWidthPx: Int = 384,
 ) {
     val context = LocalContext.current
     // 首帧先查内存缓存：命中直接显示，不闪一下占位图
     var bitmap by remember(
-        item.id, item.uriString, item.sizeBytes, item.durationMs,
+        item.id, item.uriString, item.sizeBytes, item.dateModifiedSec,
         coverMode, targetWidthPx,
     ) {
         mutableStateOf(peekThumbnail(item, coverMode, targetWidthPx))
     }
 
+    // 走全局封面调度：可见行优先、并发有界、同图只加载一次；
+    // 滑动中也照常加载（滚出屏幕的排队任务会自动取消），不再等停稳才出图。
+    // 加载失败有负缓存兜底，不在这里重试（旧版失败重试会把抽帧再跑一遍）。
     LaunchedEffect(
-        item.id, item.uriString, item.sizeBytes, item.durationMs,
-        coverMode, targetWidthPx, deferLoad,
+        item.id, item.uriString, item.sizeBytes, item.dateModifiedSec,
+        coverMode, targetWidthPx,
     ) {
         if (coverMode == CoverMode.HIDDEN) {
             bitmap = null
             return@LaunchedEffect
         }
         if (bitmap != null) return@LaunchedEffect
-        if (deferLoad) return@LaunchedEffect
-        suspend fun loadOnce(): Bitmap? = withContext(Dispatchers.IO) {
-            runCatching {
-                if (coverMode == CoverMode.BLUR) {
-                    blurredThumbnail(context, item, targetWidthPx)
-                } else {
-                    loadThumbnail(context, item, targetWidthPx)
-                }
-            }.getOrNull()
+        bitmap = try {
+            loadCoverAsync(context, item, coverMode, targetWidthPx)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
-        var loaded = loadOnce()
-        if (loaded == null) {
-            // 继续观看首张偶发占位多是旧记录/瞬时读不到，稍等再试一次。
-            delay(600)
-            loaded = loadOnce()
-        }
-        bitmap = loaded
     }
     // 封面到了轻轻淡入；一开始就在缓存里的不动画（首帧不空白）
     val coverAlpha by animateFloatAsState(
         targetValue = if (bitmap != null) 1f else 0f,
-        animationSpec = tween(180),
+        animationSpec = tween(100),
         label = "coverFade",
     )
 
@@ -166,14 +154,11 @@ fun CoverImage(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                // 模糊封面本身已是真模糊（缩到 18px 再放大），不再叠系统
+                // 实时模糊——每行一个 blur 在滑动时很吃 GPU
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(coverAlpha)
-                    .then(
-                        // 模糊封面再叠一层系统模糊（Android 12+），下采样已保证看不清
-                        if (coverMode == CoverMode.BLUR) Modifier.blur(10.dp)
-                        else Modifier
-                    ),
+                    .alpha(coverAlpha),
             )
         } else {
             Icon(
@@ -259,8 +244,8 @@ fun VideoRow(
     onExtractAudio: (() -> Unit)? = null,
     onCast: (() -> Unit)? = null,
     onAddToPlaylist: (() -> Unit)? = null,
-    deferCoverLoad: Boolean = false,
 ) {
+    val density = LocalDensity.current.density
     val isFav = store.isFavorite(item.id)
     var menuOpen by remember(item.id) { mutableStateOf(false) }
     var showDetail by remember(item.id) { mutableStateOf(false) }
@@ -294,7 +279,7 @@ fun VideoRow(
                 coverMode = store.settings.coverMode,
                 modifier = Modifier.width(112.dp).aspectRatio(16f / 9f),
                 reserveBottomSpace = showProgress,
-                deferLoad = deferCoverLoad,
+                targetWidthPx = (112 * density).toInt(),
             )
             // 续播进度条：缩进封面内侧画，轨道看得见
             if (showProgress) {
@@ -489,7 +474,7 @@ private fun VideoGridCell(
     onExtractAudio: () -> Unit,
     onCast: () -> Unit,
     onAddToPlaylist: () -> Unit,
-    deferCoverLoad: Boolean = false,
+    coverTargetWidthPx: Int = 512,
 ) {
     var menuOpen by remember(item.id) { mutableStateOf(false) }
     var showDetail by remember(item.id) { mutableStateOf(false) }
@@ -518,8 +503,7 @@ private fun VideoGridCell(
                 coverMode = store.settings.coverMode,
                 modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
                 reserveBottomSpace = showProgress,
-                deferLoad = deferCoverLoad,
-                targetWidthPx = 512,
+                targetWidthPx = coverTargetWidthPx,
             )
             if (showProgress) {
                 Box(
@@ -805,6 +789,43 @@ fun prefetchIndices(firstVisible: Int, lastVisible: Int, count: Int, extra: Int 
 }
 
 /**
+ * 预取提交顺序：可见区先（和行本身的请求合并去重），然后下方、再上方，
+ * 离可见区越近越先。纯逻辑，可单测。
+ */
+fun prefetchOrderIndices(
+    firstVisible: Int,
+    lastVisible: Int,
+    count: Int,
+    extra: Int = 6,
+): List<Int> {
+    val range = prefetchIndices(firstVisible, lastVisible, count, extra)
+    if (range.isEmpty()) return emptyList()
+    val visible = (firstVisible..lastVisible).filter { it in range }
+    val below = (lastVisible + 1..range.last).toList()
+    val above = (firstVisible - 1 downTo range.first).toList()
+    // 下方/上方交替提交，两个方向滑动都照顾到
+    val rest = mutableListOf<Int>()
+    for (i in 0 until maxOf(below.size, above.size)) {
+        if (i < below.size) rest += below[i]
+        if (i < above.size) rest += above[i]
+    }
+    return visible + rest
+}
+
+/**
+ * 网格封面目标宽（像素）：按 Adaptive(minSize=160.dp) 的列数估算格子宽，
+ * 扣掉页面边距/间距/格子内边距，再乘密度。纯逻辑，可单测。
+ */
+fun gridCoverTargetWidthPx(screenWidthDp: Int, density: Float): Int {
+    if (screenWidthDp <= 0 || density <= 0f) return 512
+    val contentDp = screenWidthDp - 20 // 左右 contentPadding 各 10
+    val columns = ((contentDp + 6) / 166).coerceAtLeast(1)
+    val cellDp = (contentDp - (columns - 1) * 6) / columns
+    val coverDp = (cellDp - 12).coerceAtLeast(80) // 格子内边距左右各 6
+    return (coverDp * density).toInt()
+}
+
+/**
  * 带多选 / 移入隐私空间 / 删除的视频列表，全部、文件夹、最近、收藏共用。
  * 长按进入多选，顶部出现操作条；移入和删除成功后先在本页去掉，
  * 再用 onRemoved 通知外层刷新资料库（外层不接也能正常用）。
@@ -847,16 +868,17 @@ private fun VideoActionList(
     val gridState = rememberLazyGridState()
     val gridView = store.settings.gridView
     val coverMode = store.settings.coverMode
-    // 滑动中暂停新封面抽帧，停下来再补；只在开始/停止时变化，不逐帧重组
-    val scrolling by remember(gridView) {
-        derivedStateOf {
-            if (gridView) gridState.isScrollInProgress else listState.isScrollInProgress
-        }
+    val density = LocalDensity.current.density
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val gridCoverWidthPx = remember(screenWidthDp, density) {
+        gridCoverTargetWidthPx(screenWidthDp, density)
     }
-    // 预取可见区前后几个封面（最多 4 个同时抽），滑过去时多半已经备好
-    LaunchedEffect(visible, gridView, coverMode) {
+    // 预取可见区前后几个封面，滑过去时多半已经备好。并发/优先级/取消
+    // 都由全局封面调度管：预取不抢可见行的车道，滑走后旧一批排队任务
+    // 随 collectLatest 取消自动撤掉，不越积越多。
+    LaunchedEffect(visible, gridView, coverMode, gridCoverWidthPx, density) {
         if (coverMode == CoverMode.HIDDEN || visible.isEmpty()) return@LaunchedEffect
-        val targetWidth = if (gridView) 512 else 384
+        val targetWidth = if (gridView) gridCoverWidthPx else (112 * density).toInt()
         snapshotFlow {
             val info = if (gridView) {
                 gridState.layoutInfo.visibleItemsInfo.map { it.index }
@@ -866,15 +888,11 @@ private fun VideoActionList(
             if (info.isEmpty()) null else info.first() to info.last()
         }.distinctUntilChanged().collectLatest { range ->
             if (range == null) return@collectLatest
-            val indices = prefetchIndices(range.first, range.second, visible.size)
-            val semaphore = Semaphore(4)
-            // coroutineScope：滑走后旧一批预取能被取消，不越积越多
+            val indices = prefetchOrderIndices(range.first, range.second, visible.size)
             coroutineScope {
                 indices.map { index ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            prefetchCover(context, visible[index], coverMode, targetWidth)
-                        }
+                    async {
+                        prefetchCover(context, visible[index], coverMode, targetWidth)
                     }
                 }.awaitAll()
             }
@@ -1112,7 +1130,7 @@ private fun VideoActionList(
                         onExtractAudio = { extractItem = item },
                         onCast = { castItem = item },
                         onAddToPlaylist = { addToPlaylistItems = listOf(item) },
-                        deferCoverLoad = scrolling,
+                        coverTargetWidthPx = gridCoverWidthPx,
                     )
                 }
             }
@@ -1159,7 +1177,6 @@ private fun VideoActionList(
                             onExtractAudio = { extractItem = item },
                             onCast = { castItem = item },
                             onAddToPlaylist = { addToPlaylistItems = listOf(item) },
-                            deferCoverLoad = scrolling,
                         )
                         footer(item)
                     }
@@ -1250,16 +1267,71 @@ fun continueWatchingList(
     records: Collection<ProgressRecord>,
     dismissed: Map<String, String>,
     limit: Int = 10,
-): List<ProgressRecord> = records
-    .filter { record ->
-        record.positionMs > 0 &&
-            !isFinished(record.positionMs, record.durationMs) &&
-            !record.item.id.startsWith("vault:") &&
-            record.item.folderPath != "vault" &&
-            dismissed[record.item.id] != record.lastPlayedAt.toString()
+): List<ProgressRecord> {
+    val sorted = records
+        .filter { record ->
+            record.positionMs > 0 &&
+                !isFinished(record.positionMs, record.durationMs) &&
+                !record.item.id.startsWith("vault:") &&
+                record.item.folderPath != "vault" &&
+                dismissed[record.item.id] != record.lastPlayedAt.toString()
+        }
+        .sortedByDescending { it.lastPlayedAt }
+    // 同一视频可能有几条记录：本地文件、下载成品、在线代理地址各一条，
+    // id 不一样但其实是同一个。按身份键去重，只留最近看的那条。
+    val kept = mutableListOf<ProgressRecord>()
+    for (record in sorted) {
+        if (kept.none { sameVideo(it, record) }) kept.add(record)
+        if (kept.size >= limit.coerceAtLeast(0)) break
     }
-    .sortedByDescending { it.lastPlayedAt }
-    .take(limit.coerceAtLeast(0))
+    return kept
+}
+
+/** 归一化地址：在线代理地址还原成真实地址，去掉查询串。 */
+private fun canonicalUri(uri: String): String {
+    var value = uri.trim()
+    if (value.contains("127.0.0.1")) {
+        val encoded = value.substringAfter("?u=", "")
+            .substringBefore('&')
+        if (encoded.isNotBlank()) {
+            value = runCatching {
+                java.net.URLDecoder.decode(encoded, "UTF-8")
+            }.getOrDefault(value)
+        }
+    }
+    return value.substringBefore('?').substringBefore('#')
+        .trimEnd('/').lowercase()
+}
+
+private fun normalizedTitle(title: String): String =
+    title.lowercase()
+        .removeSuffix(".mp4").removeSuffix(".mkv")
+        .removeSuffix(".webm").removeSuffix(".mov")
+        .replace(Regex("[\\s_\\-.]+"), " ")
+        .trim()
+
+/** 两条进度记录是不是同一个视频（本地/隐私/在线代理任一身份对上）。 */
+internal fun sameVideo(a: ProgressRecord, b: ProgressRecord): Boolean {
+    val x = a.item
+    val y = b.item
+    if (x.id == y.id) return true
+    val xUri = canonicalUri(x.uriString)
+    val yUri = canonicalUri(y.uriString)
+    if (xUri.isNotBlank() && xUri == yUri) return true
+    // 在线播放的 id 是 sniff:<真实地址>
+    val xSniff = canonicalUri(x.id.removePrefix("sniff:"))
+    val ySniff = canonicalUri(y.id.removePrefix("sniff:"))
+    if (x.id.startsWith("sniff:") && xSniff == yUri) return true
+    if (y.id.startsWith("sniff:") && ySniff == xUri) return true
+    if (x.filePath.isNotBlank() && x.filePath == y.filePath) return true
+    // 标题对上且大小或时长对上，才算同一视频，避免同名不同视频误合并
+    val title = normalizedTitle(x.title)
+    if (title.isBlank() || title != normalizedTitle(y.title)) return false
+    if (x.sizeBytes > 0 && x.sizeBytes == y.sizeBytes) return true
+    val dx = if (a.durationMs > 0) a.durationMs else x.durationMs
+    val dy = if (b.durationMs > 0) b.durationMs else y.durationMs
+    return dx > 0 && dy > 0 && kotlin.math.abs(dx - dy) <= 2_000
+}
 
 /**
  * 继续观看记录可能是旧扫描留下的：优先换成当前资料库里的同一视频，
@@ -1280,6 +1352,13 @@ internal fun resolveContinueItem(
         ?: videos.firstOrNull {
             item.sizeBytes > 0 && it.title == item.title &&
                 it.sizeBytes == item.sizeBytes
+        }
+        // 在线代理/旧记录：标题对上且时长接近，借本地那份的封面和地址
+        ?: videos.firstOrNull {
+            normalizedTitle(it.title) == normalizedTitle(item.title) &&
+                normalizedTitle(item.title).isNotBlank() &&
+                it.durationMs > 0 && record.durationMs > 0 &&
+                kotlin.math.abs(it.durationMs - record.durationMs) <= 2_000
         }
     return match?.copy(id = item.id) ?: item
 }
@@ -1304,6 +1383,7 @@ private fun ContinueWatchingRow(
         continueWatchingList(store.progress.values, store.continueDismissed)
     }
     if (records.isEmpty()) return
+    val density = LocalDensity.current.density
     Column(Modifier.fillMaxWidth()) {
         Text(
             "继续观看",
@@ -1341,7 +1421,7 @@ private fun ContinueWatchingRow(
                             coverMode = store.settings.coverMode,
                             modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
                             reserveBottomSpace = fraction > 0.01f,
-                            targetWidthPx = 384,
+                            targetWidthPx = (128 * density).toInt(),
                         )
                         if (fraction > 0.01f) {
                             Box(
@@ -1431,6 +1511,9 @@ fun VideosTab(
     onVideosRemoved: (Set<String>) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current.density
+    // 和列表行共用 320 档缓存，进文件夹不用重新抽一遍
+    val folderCoverWidthPx = (92 * density).toInt().coerceAtLeast(320)
     HiddenFoldersState.ensureLoaded(context)
     val hiddenFolders = HiddenFoldersState.folders
     // 隐藏文件夹里的视频不在全部列表里出现
@@ -1823,19 +1906,19 @@ fun FoldersTab(
     store: Store? = null,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current.density
+    val folderCoverWidthPx = (92 * density).toInt().coerceAtLeast(320)
     HiddenFoldersState.ensureLoaded(context)
     val hiddenFolders = HiddenFoldersState.folders
     val visibleFolders = remember(folders, hiddenFolders) {
         folders.filter { !isFolderHidden(it.path, hiddenFolders) }
     }
-    // 先备好前几个文件夹的封面，进页面不一个个蹦出来
-    LaunchedEffect(visibleFolders, coverMode) {
+    // 先备好前几个文件夹的封面，进页面不一个个蹦出来（走全局调度，
+    // 文件夹行本身的可见请求会把排队中的预取提优先级）
+    LaunchedEffect(visibleFolders, coverMode, folderCoverWidthPx) {
         if (coverMode == CoverMode.HIDDEN) return@LaunchedEffect
-        val semaphore = Semaphore(4)
         visibleFolders.take(12).mapNotNull { it.videos.firstOrNull() }.map { item ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit { prefetchCover(context, item, coverMode, 384) }
-            }
+            async { prefetchCover(context, item, coverMode, folderCoverWidthPx) }
         }.awaitAll()
     }
     Column(Modifier.fillMaxSize()) {
@@ -1879,6 +1962,7 @@ fun FoldersTab(
                                     item = first,
                                     coverMode = coverMode,
                                     modifier = Modifier.width(92.dp).aspectRatio(16f / 9f),
+                                    targetWidthPx = folderCoverWidthPx,
                                 )
                             }
                             Spacer(Modifier.width(14.dp))

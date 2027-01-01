@@ -165,6 +165,8 @@ fun AppChip(
     label: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    // 只有下载页等宽筛选需要收紧内边距装下数量；其他页面保持原大小
+    compact: Boolean = false,
 ) {
     val scheme = MaterialTheme.colorScheme
     val isSelected = selected
@@ -197,13 +199,17 @@ fun AppChip(
         border = BorderStroke(1.dp, border),
     ) {
         Box(
-            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            Modifier.padding(
+                horizontal = if (compact) 4.dp else 12.dp,
+                vertical = 6.dp,
+            ),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 1,
+                softWrap = false,
             )
         }
     }

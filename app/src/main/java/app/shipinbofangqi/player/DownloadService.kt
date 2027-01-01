@@ -41,16 +41,16 @@ class DownloadService : Service() {
     override fun onCreate() {
         super.onCreate()
         TaskStore.init(this)
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "下载进度", NotificationManager.IMPORTANCE_LOW),
-        )
+        LiveUpdates.ensureChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat(buildNotification("准备下载…", 0, true))
         synchronized(this) {
             if (!running) {
+                // 系统重启服务/同进程重建：上次中断的任务回队列接着下，
+                // 手动暂停的保持暂停；只用 WiFi 等设置在 processQueue 里照常生效
+                TaskStore.requeueInterrupted()
                 running = true
                 batchDone.set(0)
                 batchFailed.set(0)
@@ -287,17 +287,14 @@ class DownloadService : Service() {
     }
 
     private fun buildNotification(text: String, pct: Int, indeterminate: Boolean): Notification {
-        return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("随播")
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setColor(0xFF1E88E5.toInt())
-            .setProgress(100, pct, indeterminate)
-            .setContentIntent(openAppIntent())
-            .build()
+        // Live Update/流体云：状态栏胶囊显示百分比；隐私空间任务
+        // text 已在调用处脱敏（不露标题），这里不加任何标题信息
+        return LiveUpdates.progressNotification(
+            this, CHANNEL,
+            title = "随播 · 下载中",
+            text = text,
+            pct = if (indeterminate) null else pct,
+        )
     }
 
     private fun acquireWakeLock() {
@@ -331,6 +328,17 @@ class DownloadService : Service() {
         private const val CHANNEL = "downloads"
         private const val NOTIFY_ID = 1001
         private const val SUMMARY_ID = 1002
+
+        /**
+         * App 启动时调用：有未完成任务（等待中/上次中断）就自动拉起服务接着下，
+         * 全部是手动暂停/已完成时不启动。返回是否拉起了服务。
+         */
+        fun resumeIfNeeded(context: Context): Boolean {
+            TaskStore.init(context.applicationContext)
+            if (!TaskStore.hasResumable()) return false
+            start(context)
+            return true
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, DownloadService::class.java)

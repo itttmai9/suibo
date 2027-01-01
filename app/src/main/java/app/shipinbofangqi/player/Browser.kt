@@ -36,6 +36,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -114,6 +116,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
@@ -796,6 +802,9 @@ private fun handleVideodlUrl(url: String): Boolean {
                 author = o.optString("author"),
                 num = o.optString("num"),
                 thumb = o.optString("thumb"),
+                targetHeight = Parsers.targetHeightFromQuality(
+                    o.optString("quality"), o.optInt("targetHeight", 0),
+                ),
             )
         }.filter { it.page.isNotBlank() }
     }.getOrDefault(emptyList())
@@ -1848,9 +1857,18 @@ private fun SniffItemRow(
     sizeBytes: Long,
     onDownload: () -> Unit,
     onPlay: (() -> Unit)? = null,
+    onPreview: (() -> Unit)? = null,
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        Modifier.fillMaxWidth()
+            .then(
+                if (onPreview != null) {
+                    Modifier.clickable { onPreview() }
+                } else {
+                    Modifier
+                },
+            )
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 缩略图：图片用原图、视频用 poster，异步加载；没有/失败显示类型图标
@@ -1929,6 +1947,218 @@ private fun SniffItemRow(
     }
 }
 
+
+/** 嗅探图片全屏预览加载：带请求头拉原图，降采样到 2048 内。 */
+private suspend fun loadSniffPreviewImage(
+    item: SniffItem,
+): Pair<android.graphics.Bitmap?, String?> = withContext(Dispatchers.IO) {
+    val conn = (URL(item.url).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 8000
+        readTimeout = 15000
+        instanceFollowRedirects = true
+        setRequestProperty("User-Agent", sniffRequestUserAgent(item))
+        val referer = item.referer.ifEmpty { item.pageUrl }
+        if (referer.isNotEmpty()) setRequestProperty("Referer", referer)
+        runCatching { CookieManager.getInstance().getCookie(item.url) }
+            .getOrNull()?.takeIf { it.isNotEmpty() }
+            ?.let { setRequestProperty("Cookie", it) }
+    }
+    try {
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            return@withContext null to "网站返回了 $code，可能要登录或链接过期了"
+        }
+        val bytes = conn.inputStream.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > 32 * 1024 * 1024) {
+                    return@withContext null to "图片太大了，预览不了，可以直接下载"
+                }
+                out.write(buffer, 0, read)
+            }
+            out.toByteArray()
+        }
+        val bounds = android.graphics.BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return@withContext null to "这张图读不出来，可能不是图片或已损坏"
+        }
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 1024 &&
+            bounds.outHeight / (sample * 2) >= 1024
+        ) {
+            sample *= 2
+        }
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+            },
+        )
+        if (bitmap == null) null to "这张图读不出来，可能不是图片或已损坏"
+        else bitmap to null
+    } catch (e: Exception) {
+        null to "加载失败：${e.message ?: "网络问题"}"
+    } finally {
+        conn.disconnect()
+    }
+}
+
+/**
+ * 嗅探图片全屏预览：左右滑/按钮翻图（只在图片间），
+ * 双指缩放、双击放大缩小，顶部下载和关闭。
+ */
+@Composable
+private fun SniffImagePreviewDialog(
+    images: List<SniffItem>,
+    startIndex: Int,
+    onDownload: (SniffItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var index by remember(images, startIndex) {
+        mutableIntStateOf(startIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0)))
+    }
+    val item = images.getOrNull(index) ?: return
+    var bitmap by remember(item.url) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    var error by remember(item.url) { mutableStateOf<String?>(null) }
+    var scale by remember(item.url) { mutableStateOf(1f) }
+    var offsetX by remember(item.url) { mutableStateOf(0f) }
+    var offsetY by remember(item.url) { mutableStateOf(0f) }
+    LaunchedEffect(item.url) {
+        val (loaded, failure) = loadSniffPreviewImage(item)
+        bitmap = loaded
+        error = failure
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black),
+        ) {
+            val current = bitmap
+            when {
+                current != null -> Image(
+                    bitmap = current.asImageBitmap(),
+                    contentDescription = item.fileName,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offsetX,
+                            translationY = offsetY,
+                        )
+                        .pointerInput(item.url) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val next = (scale * zoom).coerceIn(1f, 5f)
+                                if (next <= 1.01f) {
+                                    // 没放大时左右滑翻图
+                                    if (pan.x < -28f && index < images.lastIndex) {
+                                        index++
+                                    } else if (pan.x > 28f && index > 0) {
+                                        index--
+                                    }
+                                    scale = 1f
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                } else {
+                                    scale = next
+                                    offsetX += pan.x
+                                    offsetY += pan.y
+                                }
+                            }
+                        }
+                        .pointerInput(item.url, "doubleTap") {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale > 1.01f) {
+                                        scale = 1f
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                    } else {
+                                        scale = 2.5f
+                                    }
+                                },
+                            )
+                        },
+                    contentScale = ContentScale.Fit,
+                )
+                error != null -> Text(
+                    error ?: "",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.align(Alignment.Center)
+                        .padding(horizontal = 32.dp),
+                )
+                else -> Text(
+                    "加载中…",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+            Row(
+                Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        AppIcons.Close,
+                        contentDescription = "关闭预览",
+                        tint = Color.White,
+                    )
+                }
+                Text(
+                    "${index + 1} / ${images.size}  ${item.fileName}",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { onDownload(item) }) {
+                    Icon(
+                        AppIcons.Download,
+                        contentDescription = "下载这张图",
+                        tint = Color.White,
+                    )
+                }
+            }
+            if (images.size > 1) {
+                Row(
+                    Modifier.align(Alignment.BottomCenter)
+                        .padding(bottom = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { if (index > 0) index-- },
+                        enabled = index > 0,
+                    ) { Text("上一张", color = Color.White) }
+                    OutlinedButton(
+                        onClick = {
+                            if (index < images.lastIndex) index++
+                        },
+                        enabled = index < images.lastIndex,
+                    ) { Text("下一张", color = Color.White) }
+                }
+            }
+        }
+    }
+}
+
+
 /** 筛选里的小输入框（大小 MB / 分辨率），紧凑一行多个。 */
 @Composable
 private fun SniffFilterField(
@@ -2006,6 +2236,7 @@ private fun SniffSheetContent(
     var filterOpen by remember { mutableStateOf(false) }
     // 下完直接存入隐私空间（单个和一键都按这个开关）
     var saveToVault by remember { mutableStateOf(false) }
+    var previewStartUrl by remember { mutableStateOf<String?>(null) }
 
     fun update(next: SniffFilter) {
         filter = next
@@ -2299,6 +2530,11 @@ private fun SniffSheetContent(
                                 } else {
                                     null
                                 },
+                                onPreview = if (item.kind == SniffKind.IMAGE) {
+                                    { previewStartUrl = item.url }
+                                } else {
+                                    null
+                                },
                             )
                         }
                         if (outcome.unknown.isNotEmpty()) {
@@ -2330,6 +2566,11 @@ private fun SniffSheetContent(
                                     onDownload = { onDownload(item, saveToVault) },
                                     onPlay = if (item.kind == SniffKind.VIDEO) {
                                         { onPlay(item) }
+                                    } else {
+                                        null
+                                    },
+                                    onPreview = if (item.kind == SniffKind.IMAGE) {
+                                        { previewStartUrl = item.url }
                                     } else {
                                         null
                                     },
@@ -2382,6 +2623,18 @@ private fun SniffSheetContent(
             }
             // 底部留白，免得最后一行贴着屏幕底边/导航栏
             Spacer(Modifier.height(24.dp))
+            val previewImages = shown.filter { it.kind == SniffKind.IMAGE }
+            val previewStart = previewStartUrl
+            if (previewStart != null && previewImages.isNotEmpty()) {
+                SniffImagePreviewDialog(
+                    images = previewImages,
+                    startIndex = previewImages.indexOfFirst {
+                        it.url == previewStart
+                    }.coerceAtLeast(0),
+                    onDownload = { onDownload(it, saveToVault) },
+                    onDismiss = { previewStartUrl = null },
+                )
+            }
         }
     }
 }

@@ -1535,8 +1535,11 @@ private fun demoCoverBitmap(song: SongItem): Bitmap {
 }
 
 /** 读专辑封面：下采样 + LruCache。读不到返回 null（界面显示音符占位）。 */
+private fun albumArtKey(song: SongItem): String =
+    if (song.albumId > 0) "album-${song.albumId}" else "song-${song.id}"
+
 private fun loadAlbumArt(context: Context, song: SongItem): Bitmap? {
-    val key = if (song.albumId > 0) "album-${song.albumId}" else "song-${song.id}"
+    val key = albumArtKey(song)
     AlbumArtCache.get(key)?.let { return it }
     var bitmap: Bitmap? = null
     // 1) 系统缩略图（Android 10+，对音频就是专辑图）
@@ -1577,13 +1580,22 @@ private fun SongCover(
     cornerDp: Int = 12,
 ) {
     val context = LocalContext.current
-    var bitmap by remember(song.id, demo) {
-        mutableStateOf<Bitmap?>(if (demo) demoCoverBitmap(song) else null)
+    // 首帧先查内存缓存，命中直接显示不闪占位（旧版每行都先占位再异步查）
+    var bitmap by remember(song.id, song.albumId, demo) {
+        mutableStateOf<Bitmap?>(
+            if (demo) demoCoverBitmap(song) else AlbumArtCache.get(albumArtKey(song))
+        )
     }
-    LaunchedEffect(song.id, demo) {
+    LaunchedEffect(song.id, song.albumId, demo) {
         if (!demo && bitmap == null) {
-            bitmap = withContext(Dispatchers.IO) {
-                runCatching { loadAlbumArt(context, song) }.getOrNull()
+            // 和视频封面共用全局调度：有界并发、同专辑多首歌只读一次、
+            // 读不到记负缓存，滚动回来不重复开 retriever
+            bitmap = try {
+                loadBitmapCoalesced(albumArtKey(song)) { loadAlbumArt(context, song) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
             }
         }
     }

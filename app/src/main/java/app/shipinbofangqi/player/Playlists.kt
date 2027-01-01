@@ -414,6 +414,7 @@ private fun PlaylistCard(
                     item = first,
                     coverMode = coverMode,
                     modifier = Modifier.width(96.dp).aspectRatio(16f / 9f),
+                    targetWidthPx = 320,
                 )
             } else {
                 Surface(
@@ -683,6 +684,7 @@ private fun PlaylistItemRow(
             item = item,
             coverMode = coverMode,
             modifier = Modifier.width(96.dp).aspectRatio(16f / 9f),
+            targetWidthPx = 320,
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -834,6 +836,7 @@ private fun PlaylistVideoPicker(
                                     modifier = Modifier
                                         .width(88.dp)
                                         .aspectRatio(16f / 9f),
+                                    targetWidthPx = 320,
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {

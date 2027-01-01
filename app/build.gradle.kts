@@ -15,9 +15,9 @@ android {
     defaultConfig {
         applicationId = "app.shipinbofangqi.player"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 9
-        versionName = "1.4.2"
+        targetSdk = 36
+        versionCode = 17
+        versionName = "1.5.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -64,6 +64,10 @@ android {
         compose = true
     }
     packaging {
+        jniLibs {
+            // 压缩 .so 存 APK，安装时解压，包更小
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -98,6 +102,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.media3:media3-session:1.11.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.apache.commons:commons-compress:1.28.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("androidx.compose.ui:ui-test-junit4:1.13.0")
@@ -109,3 +114,4 @@ kotlin {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
+

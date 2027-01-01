@@ -436,4 +436,97 @@ class PlayerLogicTest {
         )
         assertEquals("9:05", formatClockBattery(9, 5, -1, 0))
     }
+
+    // ---- 拖进度缩略图条 ----
+
+    @Test
+    fun seekStrip_intervalAdaptsToDuration() {
+        assertEquals(0L, seekStripIntervalMs(0))
+        assertEquals(1_000L, seekStripIntervalMs(60_000)) // 1 分钟：1 秒一张
+        assertEquals(4_000L, seekStripIntervalMs(600_000)) // 10 分钟：4 秒
+        assertEquals(7_500L, seekStripIntervalMs(1_200_000)) // 20 分钟：7.5 秒
+        assertEquals(11_500L, seekStripIntervalMs(1_800_000)) // 30 分钟：11.5 秒
+        assertEquals(22_500L, seekStripIntervalMs(3_600_000)) // 1 小时：22.5 秒
+        // 网络至少 10 秒一张
+        assertEquals(10_000L, seekStripIntervalMs(600_000, network = true))
+    }
+
+    @Test
+    fun seekStrip_timesCappedAndCoverDuration() {
+        val times = seekStripTimesMs(3_600_000, 22_500)
+        assertEquals(161, times.size)
+        assertEquals(0L, times.first())
+        assertTrue(times.last() <= 3_600_000)
+        // 超长视频张数封顶，内存有上限
+        assertEquals(
+            SEEK_STRIP_MAX_FRAMES,
+            seekStripTimesMs(10 * 3_600_000L, 1_000).size,
+        )
+        assertTrue(seekStripTimesMs(0, 1_000).isEmpty())
+    }
+
+    @Test
+    fun seekStrip_generationOrderCoarseFirst() {
+        val order = seekStripGenerationOrder(32)
+        assertEquals(32, order.size)
+        assertEquals((0 until 32).toSet(), order.toSet())
+        // 先铺满全片：前 4 张是 0/8/16/24
+        assertEquals(listOf(0, 8, 16, 24), order.take(4))
+        assertTrue(seekStripGenerationOrder(0).isEmpty())
+    }
+
+    @Test
+    fun seekStrip_nearestAvailable() {
+        assertEquals(5, seekStripNearestIndex(19_000, 4_000, 100))
+        assertEquals(0, seekStripNearestIndex(0, 4_000, 100))
+        assertEquals(99, seekStripNearestIndex(999_000, 4_000, 100))
+        // 只生成了粗粒度时用附近的
+        assertEquals(8, seekStripNearestAvailable(setOf(0, 8, 16), 10, 32))
+        assertEquals(8, seekStripNearestAvailable(setOf(0, 8, 16), 6, 32))
+        assertEquals(-1, seekStripNearestAvailable(emptySet(), 6, 32))
+    }
+
+    // ---- 拖动平滑（手抖） ----
+
+    @Test
+    fun scrubSmoother_jitterInsideDeadZoneIgnored() {
+        val s = ScrubSmoother()
+        assertEquals(0.5f, s.start(0.5f), 0.0001f)
+        // ±0.3% 来回抖，时间不动
+        assertEquals(0.5f, s.move(0.503f), 0.0001f)
+        assertEquals(0.5f, s.move(0.497f), 0.0001f)
+        assertEquals(0.5f, s.move(0.502f), 0.0001f)
+    }
+
+    @Test
+    fun scrubSmoother_clearMoveFollowsWithDeadZoneLag() {
+        val s = ScrubSmoother()
+        s.start(0.5f)
+        // 明显移动 2%：跟到死区边缘
+        assertEquals(0.5165f, s.move(0.52f), 0.0001f)
+        // 继续同向移动持续跟
+        assertEquals(0.5265f, s.move(0.53f), 0.0001f)
+    }
+
+    @Test
+    fun scrubSmoother_reversalNeedsToExitDeadZone() {
+        val s = ScrubSmoother()
+        s.start(0.5f)
+        s.move(0.52f) // 输出 0.5165
+        // 小幅回抖不回头
+        assertEquals(0.5165f, s.move(0.514f), 0.0001f)
+        assertEquals(0.5165f, s.move(0.518f), 0.0001f)
+        // 明显反向才回
+        assertEquals(0.5035f, s.move(0.50f), 0.0001f)
+    }
+
+    @Test
+    fun scrubSmoother_bigJumpSnaps() {
+        val s = ScrubSmoother()
+        s.start(0.1f)
+        assertEquals(0.8f, s.move(0.8f), 0.0001f)
+        s.reset()
+        // reset 后第一次 move 以落点为基准
+        assertEquals(0.3f, s.move(0.3f), 0.0001f)
+    }
 }

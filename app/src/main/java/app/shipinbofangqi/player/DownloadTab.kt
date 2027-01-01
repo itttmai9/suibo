@@ -78,8 +78,6 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -123,6 +121,9 @@ object DownloadActions {
                     referer = o.optString("referer"),
                     cookie = o.optString("cookie"),
                     fileName = o.optString("fileName"),
+                    targetHeight = Parsers.targetHeightFromQuality(
+                        o.optString("quality"), o.optInt("targetHeight", 0),
+                    ),
                 )
             }
         }.getOrNull() ?: return 0 to 0
@@ -509,19 +510,18 @@ fun DownloadTab(
                                     it.status == TaskStatus.PARSING ||
                                     it.status == TaskStatus.QUEUED
                             }
-                            val totalSpeed = active.sumOf { it.speedBps }
-                            val remainBytes = active.sumOf {
-                                Parsers.remainingBytes(
-                                    it.downloadedBytes, it.totalBytes, it.progress,
-                                ).coerceAtLeast(0L)
-                            }
-                            if (totalSpeed > 0 && remainBytes > 0) {
-                                append(
-                                    " · 全部下完约" +
-                                        Parsers.formatEtaApprox(remainBytes / totalSpeed),
-                                )
+                            val eta = Parsers.totalEtaSeconds(
+                                active.map {
+                                    longArrayOf(
+                                        it.downloadedBytes, it.totalBytes, 0L, it.speedBps,
+                                    )
+                                },
+                                active.map { it.progress },
+                            )
+                            if (eta > 0) {
+                                append(" · 全部下完约" + Parsers.formatEtaApprox(eta))
                             } else {
-                                append(" · 全部下完计算中")
+                                append(" · 全部下完估算中")
                             }
                         }
                     },
@@ -611,6 +611,7 @@ fun DownloadTab(
                         onClick = { filter = value },
                         label = "$label ${filterCounts[value] ?: 0}",
                         modifier = Modifier.weight(1f).height(36.dp),
+                        compact = true,
                     )
                 }
             }
@@ -1279,73 +1280,89 @@ private fun DownloadTaskCard(
     }
 }
 
+/** 下载成品对应的视频条目（封面缓存键和资料库一致时能直接命中已有封面）。 */
+private fun downloadVideoItem(task: DownloadTask): VideoItem = VideoItem(
+    id = "dl:" + task.id,
+    uriString = task.savedUri,
+    title = task.displayTitle(),
+    folderName = "", folderPath = "",
+    durationMs = 0, sizeBytes = task.fileSize,
+    width = task.videoWidth, height = task.videoHeight,
+    dateAddedSec = 0,
+)
+
 /** 封面：网络封面图下采样缓存；没封面时用已下载成品的画面/图片；再不行显示类型图标。 */
 @Composable
 private fun DownloadThumb(task: DownloadTask, demo: Boolean) {
     val context = LocalContext.current
-    var bitmap by remember(task.id, task.thumb, task.savedUri, demo) {
+    // 显示宽 104dp，目标宽 320px 足够，不用默认 384 档
+    val targetWidthPx = 320
+    var bitmap by remember(task.id, task.thumb, task.savedUri, task.status, demo) {
         mutableStateOf<Bitmap?>(
             when {
                 demo -> demoThumbFor(task.id)
                 task.thumb.isNotBlank() -> ThumbnailCache.get("dl-thumb:" + task.thumb)
+                task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
+                    task.kind == "video" ->
+                    peekThumbnail(downloadVideoItem(task), CoverMode.NORMAL, targetWidthPx)
+                task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
+                    task.kind == "image" -> ThumbnailCache.get("dl-image:" + task.savedUri)
                 else -> null
             },
         )
     }
-    LaunchedEffect(task.id, task.thumb, task.savedUri, demo) {
+    LaunchedEffect(task.id, task.thumb, task.savedUri, task.status, demo) {
         if (demo || bitmap != null) return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                when {
-                    task.thumb.isNotBlank() -> {
-                        val conn = URL(task.thumb).openConnection() as HttpURLConnection
-                        conn.connectTimeout = 10000
-                        conn.readTimeout = 10000
-                        val referer = task.referer.ifBlank { task.page }
-                            .ifBlank { Parsers.originOf(task.thumb) }
-                        if (referer.isNotBlank()) {
-                            conn.setRequestProperty("Referer", referer)
-                        }
-                        if (task.cookie.isNotBlank()) {
-                            conn.setRequestProperty("Cookie", task.cookie)
-                        }
-                        val bytes = conn.inputStream.use { input ->
-                            val out = java.io.ByteArrayOutputStream()
-                            val buffer = ByteArray(32 * 1024)
-                            while (out.size() < 2 * 1024 * 1024) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                out.write(buffer, 0, read)
-                            }
-                            out.toByteArray()
-                        }
-                        decodeSampled(bytes, 320)?.also {
-                            ThumbnailCache.put("dl-thumb:" + task.thumb, it)
-                        }
+        // 全部走全局封面调度：有界并发、同图去重、失败负缓存
+        // （旧版网络封面失败后每滚回来都重新下载一遍）
+        bitmap = try {
+            when {
+                task.thumb.isNotBlank() -> loadBitmapCoalesced("dl-thumb:" + task.thumb) {
+                    val conn = URL(task.thumb).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 10000
+                    val referer = task.referer.ifBlank { task.page }
+                        .ifBlank { Parsers.originOf(task.thumb) }
+                    if (referer.isNotBlank()) {
+                        conn.setRequestProperty("Referer", referer)
                     }
-                    task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
-                        task.kind == "video" -> loadThumbnail(
-                        context,
-                        VideoItem(
-                            id = "dl:" + task.id,
-                            uriString = task.savedUri,
-                            title = task.displayTitle(),
-                            folderName = "", folderPath = "",
-                            durationMs = 0, sizeBytes = task.fileSize,
-                            width = task.videoWidth, height = task.videoHeight,
-                            dateAddedSec = 0,
-                        ),
-                    )
-                    task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
-                        task.kind == "image" -> {
+                    if (task.cookie.isNotBlank()) {
+                        conn.setRequestProperty("Cookie", task.cookie)
+                    }
+                    val bytes = conn.inputStream.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(32 * 1024)
+                        while (out.size() < 2 * 1024 * 1024) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                    decodeSampled(bytes, targetWidthPx)?.also {
+                        ThumbnailCache.put("dl-thumb:" + task.thumb, it)
+                    }
+                }
+                task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
+                    task.kind == "video" -> loadCoverAsync(
+                    context, downloadVideoItem(task), CoverMode.NORMAL, targetWidthPx,
+                )
+                task.status == TaskStatus.DONE && task.savedUri.isNotBlank() &&
+                    task.kind == "image" ->
+                    loadBitmapCoalesced("dl-image:" + task.savedUri) {
                         val bytes = context.contentResolver
                             .openInputStream(Uri.parse(task.savedUri))
                             ?.use { it.readBytes() }
-                        bytes?.let { decodeSampled(it, 320) }
+                        bytes?.let { decodeSampled(it, targetWidthPx) }?.also {
+                            ThumbnailCache.put("dl-image:" + task.savedUri, it)
+                        }
                     }
-                    else -> null
-                }
-            }.getOrNull()
+                else -> null
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
     }
     Box(

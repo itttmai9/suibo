@@ -132,8 +132,17 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        // v1.4.8 起翻译/语音转字幕已去除：清掉旧版下载的语音模型、
+        // OCR 数据和翻译缓存，用户不用手动清（后台删，不挡启动）
+        Thread {
+            runCatching { java.io.File(filesDir, "asr").deleteRecursively() }
+            runCatching { java.io.File(filesDir, "tessdata").deleteRecursively() }
+            runCatching { deleteSharedPreferences("subtitle_translate_cache") }
+        }.start()
         TaskStore.init(this)
         screenshotScenario = intent?.getStringExtra("screenshot")
+        // 关掉重进自动接着下未完成任务（手动暂停的保持暂停）；截图模式不拉服务
+        if (screenshotScenario == null) DownloadService.resumeIfNeeded(this)
         handleIntent(intent)
         applyRecentsPrivacy()
         setContent {

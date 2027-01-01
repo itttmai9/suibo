@@ -333,6 +333,36 @@ class PureLogicTest {
     }
 
     @Test
+    fun continueWatching_dedupesSameVideo() {
+        val local = ProgressRecord(
+            item("Same Title.mp4", size = 1000, duration = 600_000),
+            60_000, 600_000, 100,
+        )
+        // 同一视频的在线代理记录：id/地址都不同，标题+时长对上
+        val online = ProgressRecord(
+            item("Same Title", duration = 601_000).copy(
+                id = "sniff:https://example.com/v.m3u8",
+                uriString = "http://127.0.0.1:1234/tok/play.m3u8" +
+                    "?u=https%3A%2F%2Fexample.com%2Fv.m3u8",
+                folderPath = "network",
+            ),
+            120_000, 601_000, 300,
+        )
+        // 同名但时长差很多，是另一个视频，不能合并
+        val other = ProgressRecord(
+            item("Same Title.mp4", duration = 60_000)
+                .copy(id = "other", uriString = "content://other"),
+            30_000, 60_000, 200,
+        )
+        val result = continueWatchingList(
+            listOf(local, online, other), emptyMap(),
+        )
+        assertEquals(2, result.size)
+        // 留最近看的那条
+        assertEquals(300L, result.first().lastPlayedAt)
+    }
+
+    @Test
     fun continueRemaining() {
         assertEquals(
             540_000L,

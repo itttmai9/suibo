@@ -560,6 +560,7 @@ private fun CleanerRow(
             item = item,
             coverMode = coverMode,
             modifier = Modifier.width(88.dp).aspectRatio(16f / 9f),
+            targetWidthPx = 320,
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

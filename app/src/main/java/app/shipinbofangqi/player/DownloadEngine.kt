@@ -38,8 +38,8 @@ object Engine {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    /** 清晰度设置已删：固定最高清（0 = 不限高），旧版本存的值一律忽略。 */
-    fun qualityMaxHeight(context: Context): Int = 0
+    /** 每任务目标高度：0=最高，720=优先720p没有就1080/最低更高档，360=低清。 */
+    fun qualityMaxHeight(task: DownloadTask): Int = task.targetHeight.coerceAtLeast(0)
 
     fun isWifi(context: Context): Boolean {
         val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
@@ -232,7 +232,7 @@ object Engine {
         context: Context, task: DownloadTask, workDir: File,
         onProgress: (DownloadTask) -> Unit,
     ) {
-        val maxHeight = qualityMaxHeight(context)
+        val maxHeight = qualityMaxHeight(task)
         val direct = task.directUrl.trim()
         val page = task.page.trim()
 
@@ -270,7 +270,12 @@ object Engine {
                 val info = Parsers.parseVideoPage(fetchText(task, page, pageReferer(task)))
                 if (task.title.isBlank() && info.title.isNotBlank()) task.title = info.title
                 if (task.thumb.isBlank() && info.thumb.isNotBlank()) task.thumb = info.thumb
-                val directFromPage = info.high.ifBlank { info.low }
+                // 没分片流时按目标高度在高/低直链里选：低清档用低链，其余用高链
+                val directFromPage = if (maxHeight in 1..480) {
+                    info.low.ifBlank { info.high }
+                } else {
+                    info.high.ifBlank { info.low }
+                }
                 when {
                     maxHeight >= 0 && info.hls.isNotBlank() ->
                         downloadHls(context, task, info.hls, workDir, maxHeight, onProgress)
@@ -703,9 +708,10 @@ object Engine {
 
     /**
      * 保存成品并把实际文件名/uri 写回任务。
-     * saveToVault 的任务不进 Download 文件夹：临时成品本来就在 App 私有目录
-     * （filesDir/work/<id>/），隐私空间开着就直接加密存入；锁着/没设置就挪进
-     * 私有待存入区，下次解锁自动存入。全程相册看不到。
+     * saveToVault 的任务加密存进下载/随播（.suiboenc，文件名随机编号，
+     * 内容和原标题都看不到）：临时成品本来就在 App 私有目录
+     * （filesDir/work/<id>/），开着/锁着都能直接加密存入；没设置/认领
+     * 没完成就挪进私有待存入区，下次解锁自动存入。明文全程相册看不到。
      */
     private fun saveFinished(
         context: Context, task: DownloadTask, source: File, name: String, mime: String,

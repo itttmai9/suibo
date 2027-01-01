@@ -19,6 +19,14 @@ object Parsers {
 
     data class Variant(val url: String, val bandwidth: Long, val width: Int, val height: Int)
 
+    /** 脚本传来的清晰度转目标高度：720->720，low->360，highest/空->0（最高）。 */
+    fun targetHeightFromQuality(quality: String, explicit: Int): Int = when {
+        explicit > 0 -> explicit
+        quality == "720" || quality == "720p" -> 720
+        quality == "low" -> 360
+        else -> 0
+    }
+
     data class Segment(val url: String, val sequence: Long)
 
     data class MediaPlaylist(
@@ -577,6 +585,37 @@ object Parsers {
                     .takeIf { it > 0 } ?: -1L
             else -> -1L
         }
+
+    /**
+     * 全部下完预估秒数：剩余总大小 / 当前总速度。
+     * 排队任务总大小未知时，用已知任务的平均总大小估算它的剩余；
+     * 没有任何已知大小作依据或速度为 0 时返回 -1（界面显示估算中，别乱报）。
+     * items: (已下字节, 总字节, 进度, 速度) 只传未完成任务。
+     */
+    fun totalEtaSeconds(items: List<LongArray>, progresses: List<Float>): Long {
+        val totalSpeed = items.sumOf { it[3] }
+        if (totalSpeed <= 0 || items.isEmpty()) return -1L
+        val knownTotals = items.mapIndexedNotNull { i, it ->
+            when {
+                it[1] > 0 -> it[1]
+                progresses[i] > 0.01f && it[0] > 0 -> (it[0] / progresses[i]).toLong()
+                else -> null
+            }
+        }
+        var remain = 0L
+        items.forEachIndexed { i, it ->
+            val r = remainingBytes(it[0], it[1], progresses[i])
+            remain += when {
+                r > 0 -> r
+                it[0] > 0 && progresses[i] >= 1f -> 0L
+                knownTotals.isNotEmpty() ->
+                    (knownTotals.average().toLong() - it[0]).coerceAtLeast(0L)
+                else -> return -1L
+            }
+        }
+        if (remain <= 0) return -1L
+        return remain / totalSpeed
+    }
 
     fun formatEta(seconds: Long): String = when {
         seconds < 60 -> "${seconds.coerceAtLeast(1)} 秒"

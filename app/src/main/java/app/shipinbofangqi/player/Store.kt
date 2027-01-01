@@ -364,6 +364,7 @@ fun itemToJson(item: VideoItem): JSONObject = JSONObject().apply {
     put("dateAddedSec", item.dateAddedSec)
     put("mimeType", item.mimeType)
     put("filePath", item.filePath)
+    put("dateModifiedSec", item.dateModifiedSec)
 }
 
 fun itemFromJson(o: JSONObject): VideoItem = VideoItem(
@@ -379,4 +380,5 @@ fun itemFromJson(o: JSONObject): VideoItem = VideoItem(
     dateAddedSec = o.optLong("dateAddedSec"),
     mimeType = o.optString("mimeType"),
     filePath = o.optString("filePath"),
+    dateModifiedSec = o.optLong("dateModifiedSec"),
 )

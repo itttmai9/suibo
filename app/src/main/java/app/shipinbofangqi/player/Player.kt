@@ -40,6 +40,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -60,6 +61,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -68,6 +70,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -94,6 +97,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -143,6 +149,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.util.Calendar
 import kotlin.math.abs
 
@@ -316,6 +323,55 @@ fun playbackUri(item: VideoItem, useAlternate: Boolean = false): Uri {
         if (original.scheme == "file" && fileUri != null) original else fileUri ?: original
     } else {
         fileUri ?: original
+    }
+}
+
+/**
+ * 拖进度预览取帧：本地文件/系统地址/网络地址（嗅探在线播放的
+ * 本地代理地址也能取）用系统取帧；隐私空间走随机解密取帧。
+ * 取不到返回 null，界面只显示时间。IO 线程调用。
+ */
+internal suspend fun extractSeekPreviewFrame(
+    context: Context,
+    item: VideoItem,
+    timeMs: Long,
+): Bitmap? {
+    if (item.id.startsWith("vault:")) {
+        return Vault.frameBitmap(
+            context, item.id.removePrefix("vault:"), timeMs,
+        )
+    }
+    return withContext(Dispatchers.IO) {
+        val retriever = android.media.MediaMetadataRetriever()
+        try {
+            when {
+                item.filePath.isNotEmpty() && File(item.filePath).canRead() ->
+                    retriever.setDataSource(item.filePath)
+                isNetworkUrl(item.uriString) ->
+                    retriever.setDataSource(item.uriString, emptyMap())
+                else -> retriever.setDataSource(
+                    context, Uri.parse(item.uriString),
+                )
+            }
+            // 预览要快：取最近关键帧 + 小尺寸解码，拖动才跟得上
+            val frame = if (android.os.Build.VERSION.SDK_INT >= 27) {
+                retriever.getScaledFrameAtTime(
+                    timeMs.coerceAtLeast(0) * 1000,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    240, 240,
+                )
+            } else {
+                retriever.getFrameAtTime(
+                    timeMs.coerceAtLeast(0) * 1000,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                )
+            }
+            frame?.let { scaleCoverDown(it, 240) }
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 }
 
@@ -638,6 +694,30 @@ fun PlayerScreen(
     var showTimerDialog by remember { mutableStateOf(false) }
     var showCustomTimer by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
+    // 拖进度预览小图
+    var seekPreviewBitmap by remember(request) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    // 预览取帧队列：同一时间只取一帧，拖动中只记最新位置，
+    // 取完立刻补取最新位置，旧帧不覆盖新位置
+    var seekPreviewBusy by remember { mutableStateOf(false) }
+    var seekPreviewPending by remember { mutableLongStateOf(-1L) }
+    // 精修帧缓存（按秒桶）：拖回已看过的位置秒显，相邻位置预取。
+    // 缩略图条负责秒显，这里只留最近 24 张准确帧，封顶内存
+    val seekPreviewCache = remember(request) {
+        object : LinkedHashMap<Long, android.graphics.Bitmap>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<Long, android.graphics.Bitmap>,
+            ) = size > 24
+        }
+    }
+    // 缩略图条：打开视频后后台预生成，拖动先秒显最近一张再精修。
+    // 只在内存（隐私空间明文不落盘），切视频清空
+    val seekStrip = remember(request) {
+        androidx.compose.runtime.mutableStateMapOf<Int, android.graphics.Bitmap>()
+    }
+    var seekStripIntervalMs by remember(request) { mutableLongStateOf(0L) }
+    var seekStripCount by remember(request) { mutableIntStateOf(0) }
     // v1.2.0 增强状态
     var showMoreDialog by remember { mutableStateOf(false) }
     var showTracksDialog by remember { mutableStateOf(false) }
@@ -837,6 +917,144 @@ fun PlayerScreen(
     // 当前视频（切到下一个时跟着变；网络播放时是 overrideItem）
     val currentItem = overrideItem ?: request.queue.getOrNull(currentIndex)
     val isNetwork = currentItem?.let { isNetworkUrl(it.uriString) } == true
+    val isVaultItem = currentItem?.id?.startsWith("vault:") == true
+    // 拖进度预览：缩略图条秒显 + 准确帧精修，取不到只显示时间
+    // 切视频清预览缓存，避免同秒桶串到上一个视频的画面
+    LaunchedEffect(currentItem?.id) {
+        seekPreviewCache.clear()
+        seekStrip.clear()
+        seekStripIntervalMs = 0L
+        seekStripCount = 0
+    }
+    // 后台预生成缩略图条：等起播稳了再开始，粗到细铺满全片，
+    // 已生成部分立刻可用；拖动时暂停生成让路给精修，不卡播放
+    val stripDurationMs = (currentItem?.durationMs ?: 0L)
+        .takeIf { it > 0 } ?: durationMs
+    LaunchedEffect(currentItem?.id, stripDurationMs > 0) {
+        val item = currentItem ?: return@LaunchedEffect
+        if (stripDurationMs <= 0) return@LaunchedEffect
+        val network = isNetworkUrl(item.uriString)
+        val interval = seekStripIntervalMs(stripDurationMs, network)
+        val times = seekStripTimesMs(stripDurationMs, interval)
+        if (times.isEmpty()) return@LaunchedEffect
+        seekStripIntervalMs = interval
+        seekStripCount = times.size
+        // 先让视频起播，生成不抢首帧
+        delay(800)
+        var consecutiveFailures = 0
+        val frameDelayMs = when {
+            network -> 150L
+            item.id.startsWith("vault:") -> 60L
+            else -> 20L
+        }
+        val onFrame: suspend (Int, android.graphics.Bitmap?) -> Boolean =
+            { index, bitmap ->
+                // 拖动中暂停生成，精修优先
+                while (scrubbing) delay(120)
+                if (bitmap != null) {
+                    consecutiveFailures = 0
+                    withContext(Dispatchers.Main) { seekStrip[index] = bitmap }
+                } else {
+                    consecutiveFailures++
+                }
+                delay(frameDelayMs)
+                // 连续取不到（编码不支持/网络不行）就停，不白耗电流量
+                consecutiveFailures < 8
+            }
+        val order = seekStripGenerationOrder(times.size)
+        runCatching {
+            if (item.id.startsWith("vault:")) {
+                Vault.forEachFrameBitmap(
+                    context, item.id.removePrefix("vault:"),
+                    times, order, onFrame,
+                )
+            } else {
+                generateSeekStrip(context, item, times, order, onFrame)
+            }
+        }
+    }
+    val seekPreviewBucket = if (scrubbing && durationMs > 0) {
+        (scrubFraction * durationMs / 1000).toLong()
+    } else {
+        -1L
+    }
+    LaunchedEffect(seekPreviewBucket, currentItem?.id) {
+        if (seekPreviewBucket < 0) {
+            seekPreviewPending = -1L
+            seekPreviewBitmap = null
+            return@LaunchedEffect
+        }
+        val item = currentItem ?: return@LaunchedEffect
+        // 不用 LaunchedEffect 取消来防抖：取帧是阻塞 IO，取消后旧协程
+        // 还会把旧帧/空值写回来盖掉新位置。改成单飞队列+只记最新。
+        // 秒显：准确帧缓存命中直接显示；没命中先显示缩略图条
+        // 最近一张（已生成部分），下面再精修成准确位置的帧
+        val exact = seekPreviewCache[seekPreviewBucket]
+        if (exact != null) {
+            seekPreviewBitmap = exact
+        } else if (seekStripIntervalMs > 0 && seekStripCount > 0) {
+            val target = seekStripNearestIndex(
+                seekPreviewBucket * 1000, seekStripIntervalMs, seekStripCount,
+            )
+            val nearest = seekStripNearestAvailable(
+                seekStrip.keys, target, seekStripCount,
+            )
+            if (nearest >= 0) {
+                seekStrip[nearest]?.let { seekPreviewBitmap = it }
+            }
+        }
+        seekPreviewPending = seekPreviewBucket
+        if (seekPreviewBusy) return@LaunchedEffect
+        seekPreviewBusy = true
+        scope.launch {
+            try {
+                do {
+                    while (seekPreviewPending >= 0 && scrubbing) {
+                        val bucket = seekPreviewPending
+                        seekPreviewPending = -1L
+                        if (seekPreviewCache[bucket] == null) {
+                            val bitmap = runCatching {
+                                extractSeekPreviewFrame(
+                                    context, item, bucket * 1000,
+                                )
+                            }.getOrNull()
+                            if (bitmap != null) {
+                                seekPreviewCache[bucket] = bitmap
+                            }
+                        }
+                        // 期间又拖走了就不显示这帧，下一轮取最新位置
+                        if (scrubbing && seekPreviewPending < 0) {
+                            seekPreviewCache[bucket]?.let {
+                                seekPreviewBitmap = it
+                            }
+                            // 预取相邻位置，拖过去时已在缓存里；
+                            // 预取间隙检查 pending，有新位置立刻让路
+                            for (offset in listOf(3L, -3L, 6L, -6L, 12L, -12L)) {
+                                if (!scrubbing || seekPreviewPending >= 0) break
+                                val neighbor = bucket + offset
+                                if (neighbor < 0 ||
+                                    seekPreviewCache.containsKey(neighbor)
+                                ) {
+                                    continue
+                                }
+                                val bitmap = runCatching {
+                                    extractSeekPreviewFrame(
+                                        context, item, neighbor * 1000,
+                                    )
+                                }.getOrNull()
+                                if (bitmap != null) {
+                                    seekPreviewCache[neighbor] = bitmap
+                                }
+                            }
+                        }
+                    }
+                    delay(30)
+                } while (seekPreviewPending >= 0 && scrubbing)
+            } finally {
+                seekPreviewBusy = false
+            }
+        }
+    }
 
     fun saveCurrentProgress(forcePersist: Boolean = false) {
         val item = overrideItem
@@ -1451,8 +1669,9 @@ fun PlayerScreen(
     }
 
     // 控制栏自动隐藏
-    LaunchedEffect(controlsVisible, isPlaying, locked) {
-        if (controlsVisible && isPlaying && !locked) {
+    LaunchedEffect(controlsVisible, isPlaying, locked, scrubbing) {
+        // 拖进度期间不自动隐藏，松手后 scrubbing 变化重启计时
+        if (controlsVisible && isPlaying && !locked && !scrubbing) {
             delay(3500)
             controlsVisible = false
         }
@@ -1691,6 +1910,7 @@ fun PlayerScreen(
         controlsVisible = true
     }
 
+
     // 截图：藏起控制层后截 PlayerView 区域，存相册
     fun takeScreenshot() {
         val view = playerViewRef ?: return
@@ -1854,6 +2074,7 @@ fun PlayerScreen(
                     AspectMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     AspectMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                 }
+                view.subtitleView?.visibility = android.view.View.VISIBLE
                 // 字幕样式：颜色/描边/背景/底部位置/字号，设置变了立刻生效
                 view.subtitleView?.apply {
                     setStyle(
@@ -2232,6 +2453,12 @@ fun PlayerScreen(
                     currentIndex < request.queue.lastIndex,
                 onBack = { exitPlayer() },
                 orientationMode = sessionOrientationMode,
+                seekPreviewBitmap = if (scrubbing) seekPreviewBitmap else null,
+                seekPreviewTimeMs = if (scrubbing) {
+                    (scrubFraction * durationMs).toLong()
+                } else {
+                    null
+                },
                 onMoreClick = { showMoreDialog = true },
                 onScreenshotClick = if (settings.screenshotEnabled) {
                     { takeScreenshot() }
@@ -3200,6 +3427,8 @@ fun PlayerControlsOverlay(
     onMoreClick: (() -> Unit)? = null,
     onScreenshotClick: (() -> Unit)? = null,
     orientationMode: OrientationMode = OrientationMode.AUTO,
+    seekPreviewBitmap: Bitmap? = null,
+    seekPreviewTimeMs: Long? = null,
 ) {
     if (locked) {
         Box(Modifier.fillMaxSize()) {
@@ -3224,6 +3453,8 @@ fun PlayerControlsOverlay(
     val fraction = progressFraction(positionMs, durationMs)
     var sliderFraction by remember { mutableFloatStateOf(fraction) }
     var scrubbingLocal by remember { mutableStateOf(false) }
+    // 手抖平滑：小幅抖动不改时间，明显移动才跟，时间不来回跳
+    val scrubSmoother = remember { ScrubSmoother() }
     LaunchedEffect(fraction) {
         if (!scrubbingLocal) sliderFraction = fraction
     }
@@ -3284,6 +3515,46 @@ fun PlayerControlsOverlay(
                 )
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
+            // 拖动预览小图：跟手指位置走，取不到帧只显示时间
+            if (scrubbingLocal && seekPreviewTimeMs != null) {
+                Box(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier
+                            .align(
+                                BiasAlignment(
+                                    (sliderFraction * 2f - 1f)
+                                        .coerceIn(-0.82f, 0.82f),
+                                    0f,
+                                ),
+                            )
+                            .background(
+                                Color.Black.copy(alpha = 0.75f),
+                                RoundedCornerShape(12.dp),
+                            )
+                            .padding(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        val preview = seekPreviewBitmap
+                        if (preview != null) {
+                            Image(
+                                bitmap = preview.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(width = 132.dp, height = 74.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                                contentScale = ContentScale.Crop,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                        }
+                        Text(
+                            formatDuration(seekPreviewTimeMs),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     formatDuration(positionMs),
@@ -3295,13 +3566,21 @@ fun PlayerControlsOverlay(
                     onValueChange = { v ->
                         if (!scrubbingLocal) {
                             scrubbingLocal = true
-                            onScrubStart(v)
+                            // 按下以落点为基准，之后拖动走平滑
+                            val start = scrubSmoother.start(v)
+                            sliderFraction = start
+                            onScrubStart(start)
+                            onScrub(start)
+                        } else {
+                            val smoothed = scrubSmoother.move(v)
+                            sliderFraction = smoothed
+                            onScrub(smoothed)
                         }
-                        sliderFraction = v
-                        onScrub(v)
                     },
                     onValueChangeFinished = {
                         scrubbingLocal = false
+                        scrubSmoother.reset()
+                        // 松手跳平滑后的稳定位置，不吃最后一抖
                         onScrubEnd(sliderFraction)
                     },
                     valueRange = 0f..1f,
