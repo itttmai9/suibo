@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.18
+// @version      3.9.19
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -294,7 +294,8 @@
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
-      onlyMode: false, categoryBlock: true, categories: [], customCategories: [],
+      onlyMode: false, categoryBlock: true, categorySyncV2: true,
+      categories: ['ai', 'bbw', 'black_woman'], customCategories: [],
       onlyWords: ['白虎', 'shaved', 'bald', 'smooth', 'hairless', '无毛', '光滑'],
       custom: [] };
     try {
@@ -319,6 +320,22 @@
       if (typeof saved.categoryBlock === 'boolean') s.categoryBlock = saved.categoryBlock;
       if (Array.isArray(saved.categories)) s.categories = saved.categories;
       if (Array.isArray(saved.customCategories)) s.customCategories = saved.customCategories;
+      // AI/肥胖/黑人与分类屏蔽是同一件事，只保留分类里的一个开关：
+      // 旧版单独开关开着的，自动并进分类选择；之后标题判断跟分类选择同步。
+      s.categories = Array.from(new Set((s.categories || []).map(normCategory).filter(Boolean)));
+      s.customCategories = Array.from(new Set((s.customCategories || []).map(normCategory).filter(Boolean)));
+      var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+      if (!saved.categorySyncV2) {
+        Object.keys(syncMap).forEach(function (slug) {
+          if (s[syncMap[slug]] && s.categories.indexOf(slug) === -1) s.categories.push(slug);
+        });
+        s.categorySyncV2 = true;
+        try { localStorage.setItem('xvdl_block', JSON.stringify(s)); } catch (e2) {}
+      }
+      var selectedCats = s.categories.concat(s.customCategories);
+      Object.keys(syncMap).forEach(function (slug) {
+        s[syncMap[slug]] = selectedCats.indexOf(slug) !== -1;
+      });
     } catch (e) {}
     return s;
   }
@@ -374,7 +391,7 @@
     ['anal','肛交'],['brunette','褐发'],['black_woman','黑人'],['redhead','红发'],
     ['fucked_up_family','家庭乱搞'],['blonde','金发'],['big_cock','巨屌'],['big_tits','巨乳'],
     ['big_ass','巨臀'],['blowjob','口交'],['latina','拉丁裔'],['milf','辣妈'],
-    ['gapes','裂开'],['ass','美臀'],['lesbian','女同'],['bbw','胖女'],
+    ['gapes','裂开'],['ass','美臀'],['lesbian','女同'],['bbw','肥胖'],
     ['squirting','喷出'],['fisting','拳交'],['gangbang','群交'],['teen','少女'],
     ['cumshot','射颜'],['cam_porn','摄像头'],['bi_sexual','双性恋'],['stockings','丝袜'],
     ['oiled','涂油'],['lingerie','性感内衣'],['asian_woman','亚洲'],['amateur','业余'],
@@ -792,8 +809,8 @@
     // 开关做成小格子，点一下切换，红色是开
     function chip(label, key) {
       var on = s[key];
-      return mkBtn(label + (on ? ' · 开' : ' · 关'),
-        'border:0;border-radius:10px;padding:11px 4px;font-size:14px;cursor:pointer;' +
+      var b = mkBtn(label,
+        'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;' +
         '-webkit-tap-highlight-color:transparent;color:#fff;' +
         (on ? 'background:#e62117;font-weight:700' : 'background:rgba(255,255,255,.14)'),
         function () {
@@ -802,20 +819,22 @@
           applyBlocking();
           openBlockSettingsRefresh(prevMode);
         });
+      b.title = label + (on ? '：已开' : '：已关');
+      return b;
     }
-    var chipGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px');
-    [['AI', 'ai'], ['动漫', 'anime'], ['广告', 'ads'],
-     ['老年', 'elderly'], ['肥胖', 'fat'], ['黑人', 'ebony'],
-     ['已看标记', 'watchedMark'], ['标记已下载', 'downloadedMark'], ['去重复', 'dedupe'], ['标题翻译', 'translate'],
-     ['无限滚动', 'infiniteScroll'], ['只看高清', 'onlyHD'], ['只看新视频', 'onlyNew']
-    ].forEach(function (item) { chipGrid.appendChild(chip(item[0], item[1])); });
-
-    var onlyRow = el('div', 'display:flex;align-items:center;gap:8px;margin-top:8px');
-    var onlyChip = chip('只看模式', 'onlyMode');
-    onlyChip.style.flex = '1';
-    onlyRow.appendChild(onlyChip);
-    onlyRow.appendChild(el('span', 'color:#bbb;font-size:12px;flex:1',
-      '只显示带「只看词」的视频，词表在下面改'));
+    function groupTitle(text) {
+      return el('div', 'color:#bbb;font-size:12px;font-weight:700;margin:12px 0 6px', text);
+    }
+    function chipRow(items) {
+      var row = el('div', 'display:grid;grid-template-columns:repeat(' + items.length + ',1fr);gap:6px');
+      items.forEach(function (item) { row.appendChild(chip(item[0], item[1])); });
+      return row;
+    }
+    var blockRow = chipRow([['动漫', 'anime'], ['老年', 'elderly'], ['广告', 'ads']]);
+    var markRow = chipRow([['已看', 'watchedMark'], ['已下载', 'downloadedMark'],
+      ['去重复', 'dedupe'], ['标题翻译', 'translate']]);
+    var filterRow = chipRow([['只看模式', 'onlyMode'], ['只看收藏', 'onlyFav'],
+      ['只看高清', 'onlyHD'], ['只看新视频', 'onlyNew']]);
 
     var durationRow = el('div', 'display:flex;align-items:center;gap:6px;margin-top:8px');
     durationRow.appendChild(el('span', 'color:#bbb;font-size:13px;flex:none', '时长'));
@@ -867,10 +886,14 @@
         if (v === 'default') location.reload();
         else { applyBlocking(); openBlockSettingsRefresh(prevMode); }
       });
-    var randomRow = btnRow([
-      mkBtn('🎲 随机看一个', BTN, randomVideo),
-      mkBtn('批量屏蔽作者', BTN, enterBatchMode)
-    ]);
+    var browseRow = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px');
+    browseRow.appendChild(chip('无限滚动', 'infiniteScroll'));
+    browseRow.appendChild(mkBtn('随机看一个',
+      'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;color:#fff;' +
+      '-webkit-tap-highlight-color:transparent;background:rgba(255,255,255,.14)', randomVideo));
+    browseRow.appendChild(mkBtn('批量屏蔽作者',
+      'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;color:#fff;' +
+      '-webkit-tap-highlight-color:transparent;background:rgba(255,255,255,.14)', enterBatchMode));
 
     // 可折叠分组
     function section(title, bodyNodes, openDefault) {
@@ -949,10 +972,6 @@
     var favHead = el('div', 'display:flex;align-items:center;gap:8px;margin-top:12px');
     favHead.appendChild(el('span', 'font-weight:700;flex:1',
       '收藏作者（' + favs.length + ' 个）'));
-    var onlyFavChip = chip('只看收藏', 'onlyFav');
-    onlyFavChip.style.flex = 'none';
-    onlyFavChip.style.padding = '8px 14px';
-    favHead.appendChild(onlyFavChip);
     authorNodes.push(favHead);
     if (favs.length) {
       var favList = el('div', 'max-height:150px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
@@ -1080,15 +1099,8 @@
 
     // 屏蔽分类分组：常用分类多选 + 自定义
     var catNodes = [];
-    var catSwitchRow = el('div', 'display:flex;align-items:center;gap:8px');
-    var catChip = chip('分类屏蔽', 'categoryBlock');
-    catChip.style.flex = 'none';
-    catChip.style.padding = '8px 14px';
-    catSwitchRow.appendChild(catChip);
-    catSwitchRow.appendChild(el('span', 'color:#bbb;font-size:12px;flex:1',
-      '主页/列表刷到选中的分类自动隐藏，作者主页不屏蔽'));
-    catNodes.push(catSwitchRow);
-    var catGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;margin-top:8px');
+    var catGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px');
+    catGrid.appendChild(chip('总开关', 'categoryBlock'));
     SITE_CATEGORIES.forEach(function (item) {
       var slug = item[0];
       var on = (s.categories || []).indexOf(slug) !== -1;
@@ -1101,6 +1113,11 @@
           var idx = list.indexOf(slug);
           if (idx === -1) list.push(slug); else list.splice(idx, 1);
           s.categories = list;
+          var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+          if (syncMap[slug]) {
+            s[syncMap[slug]] = list.indexOf(slug) !== -1 ||
+              (s.customCategories || []).indexOf(slug) !== -1;
+          }
           saveBlockSettings(s);
           applyBlocking();
           openBlockSettingsRefresh(prevMode);
@@ -1118,6 +1135,11 @@
       mkBtn('保存自定义分类', BTN_RED, function () {
         s.customCategories = customCatInput.value.split(/[,，]/)
           .map(normCategory).filter(Boolean);
+        var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+        Object.keys(syncMap).forEach(function (slug) {
+          s[syncMap[slug]] = (s.categories || []).indexOf(slug) !== -1 ||
+            s.customCategories.indexOf(slug) !== -1;
+        });
         saveBlockSettings(s);
         applyBlocking();
         openBlockSettingsRefresh(prevMode);
@@ -1127,16 +1149,21 @@
     var nodes = [
       header,
       countLine,
-      chipGrid,
-      onlyRow,
+      groupTitle('屏蔽'),
+      blockRow,
+      section('分类（已选 ' +
+        ((s.categories || []).length + (s.customCategories || []).length) + ' 个）',
+        catNodes, true),
+      groupTitle('标记'),
+      markRow,
+      groupTitle('筛选'),
+      filterRow,
       durationRow,
       viewsRow,
       sortRow,
-      randomRow,
-      section('屏蔽分类（已选 ' +
-        ((s.categories || []).length + (s.customCategories || []).length) + ' 个）',
-        catNodes, false),
-      section('屏蔽作者（' + authors.length + ' 个）', authorNodes, true),
+      groupTitle('浏览'),
+      browseRow,
+      section('屏蔽作者（' + authors.length + ' 个）', authorNodes, false),
       section('本页被屏蔽（' + lastBlockedList.length + ' 个）',
         videoListNodes(lastBlockedList, {
           emptyText: '这一页没有被屏蔽的视频。',
@@ -1663,7 +1690,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'categoryBlock'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom);
@@ -1672,6 +1699,21 @@
     if (cats) current.categories = cats.map(normCategory);
     var customCats = cleanWordList(incoming.customCategories);
     if (customCats) current.customCategories = customCats.map(normCategory);
+    // AI/肥胖/黑人只有一个开关：导入时分类与旧单独开关互相同步
+    var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+    if (cats || customCats) {
+      var selectedCats = (current.categories || []).concat(current.customCategories || []);
+      Object.keys(syncMap).forEach(function (slug) {
+        current[syncMap[slug]] = selectedCats.indexOf(slug) !== -1;
+      });
+    } else {
+      Object.keys(syncMap).forEach(function (slug) {
+        var idx = current.categories.indexOf(slug);
+        if (current[syncMap[slug]] && idx === -1) current.categories.push(slug);
+        if (!current[syncMap[slug]] && idx !== -1) current.categories.splice(idx, 1);
+      });
+    }
+    current.categorySyncV2 = true;
     var onlyWords = cleanWordList(incoming.onlyWords);
     if (onlyWords && onlyWords.length) current.onlyWords = onlyWords;
     saveBlockSettings(current);
