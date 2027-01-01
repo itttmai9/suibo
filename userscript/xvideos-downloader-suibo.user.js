@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.34
+// @version      3.9.36
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -481,7 +481,7 @@
   var catCache = null;
   function loadCatCache() {
     if (catCache) return catCache;
-    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats2') || '{}'); }
+    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats3') || '{}'); }
     catch (e) { catCache = {}; }
     if (!catCache || typeof catCache !== 'object' || Array.isArray(catCache)) catCache = {};
     return catCache;
@@ -491,27 +491,45 @@
     if (keys.length > 2000) {
       keys.slice(0, keys.length - 2000).forEach(function (k) { delete catCache[k]; });
     }
-    try { localStorage.setItem('xvdl_video_cats2', JSON.stringify(catCache)); }
+    try { localStorage.setItem('xvdl_video_cats3', JSON.stringify(catCache)); }
     catch (e) {
       // 存满了清掉一半再试，实在不行只用内存缓存
       var ks = Object.keys(catCache);
       ks.slice(0, Math.floor(ks.length / 2)).forEach(function (k) { delete catCache[k]; });
-      try { localStorage.setItem('xvdl_video_cats2', JSON.stringify(catCache)); } catch (e2) {}
+      try { localStorage.setItem('xvdl_video_cats3', JSON.stringify(catCache)); } catch (e2) {}
     }
   }
-  function parseCategoriesFromHtml(html) {
+  function parseCategoriesFromHtml(html, complete) {
     var text = String(html || '');
     var m = text.match(/"categories"\s*:\s*"([^"]*)"/) ||
       text.match(/wpn_categories\s*=\s*"([^"]*)"/);
     if (!m) return null;
+    // 真标签不在 categories/keywords 里（keywords 只是标题拆词），在
+    // 页面后面 video-tags-list 的 /tags/xxx 链接里（实测 categories
+    // 在约 23KB、标签列表在约 42KB）。流式读取必须等标签列表读完
+    // 才能返回，否则屏蔽的标签永远判不中、还把不完整结果缓存住。
+    var tagSeg = '';
+    var ti = text.indexOf('video-tags-list');
+    if (ti !== -1) {
+      var end = text.indexOf('</ul>', ti);
+      if (end === -1 && !complete) return null; // 标签列表还没读完
+      tagSeg = text.slice(ti, end === -1 ? undefined : end);
+    } else if (!complete) {
+      return null; // 还没读到标签列表，继续读
+    }
     var out = m[1].split(',').map(normCategory).filter(Boolean);
-    // 标签在 keywords 字段里（实测 cosplay 视频：categories 没有 cosplay，
-    // keywords 里有），一并收进来，标签预设才能判
     var k = text.match(/"keywords"\s*:\s*"([^"]*)"/);
     if (k) {
       k[1].split(',').map(normCategory).filter(Boolean).forEach(function (x) {
         if (out.indexOf(x) === -1) out.push(x);
       });
+    }
+    var tagRe = /href="\/tags\/([^"/?#]+)"/g, tm;
+    while ((tm = tagRe.exec(tagSeg))) {
+      var slug = '';
+      try { slug = normCategory(decodeURIComponent(tm[1])); }
+      catch (e) { slug = normCategory(tm[1]); }
+      if (slug && out.indexOf(slug) === -1) out.push(slug);
     }
     return out;
   }
@@ -543,8 +561,18 @@
           loadCatCache()[job.id] = cats;
           saveCatCache();
           scheduleApplyBlocking();
+        } else if ((job.tries = (job.tries || 0) + 1) < 3) {
+          setTimeout(function () {
+            catQueue.push(job); pumpCategoryQueue();
+          }, 3000 * job.tries);
         }
-      }).catch(function () {}).then(function () {
+      }).catch(function () {
+        if ((job.tries = (job.tries || 0) + 1) < 3) {
+          setTimeout(function () {
+            catQueue.push(job); pumpCategoryQueue();
+          }, 3000 * job.tries);
+        }
+      }).then(function () {
         catActive--;
         catQueued.delete(job.id);
         pumpCategoryQueue();
@@ -555,14 +583,14 @@
     return fetch(url, { credentials: 'same-origin' }).then(function (resp) {
       if (!resp.ok) return null;
       if (!resp.body || !resp.body.getReader) {
-        return resp.text().then(parseCategoriesFromHtml);
+        return resp.text().then(function (h) { return parseCategoriesFromHtml(h, true); });
       }
       var reader = resp.body.getReader();
       var decoder = new TextDecoder();
       var buf = '';
       function step() {
         return reader.read().then(function (r) {
-          if (r.done) return parseCategoriesFromHtml(buf);
+          if (r.done) return parseCategoriesFromHtml(buf, true);
           buf += decoder.decode(r.value, { stream: true });
           var cats = parseCategoriesFromHtml(buf);
           if (cats) {
@@ -571,7 +599,7 @@
           }
           if (buf.length > 262144) {
             try { reader.cancel(); } catch (e) {}
-            return null;
+            return parseCategoriesFromHtml(buf, true);
           }
           return step();
         });
@@ -2392,8 +2420,8 @@
   function saveTranslateCache() {
     try {
       var keys = Object.keys(translateCache);
-      if (keys.length > 800) {
-        keys.slice(0, keys.length - 800).forEach(function (k) { delete translateCache[k]; });
+      if (keys.length > 6000) {
+        keys.slice(0, keys.length - 6000).forEach(function (k) { delete translateCache[k]; });
       }
       localStorage.setItem('xvdl_translate', JSON.stringify(translateCache));
     } catch (e) {}
@@ -2412,19 +2440,49 @@
         return (data[0] || []).map(function (part) { return part[0] || ''; }).join('');
       } catch (e) { return ''; }
     };
+    var fallback = function () {
+      // 谷歌翻译在用户网络可能不通，换 MyMemory 免费接口再试一次
+      var url2 = 'https://api.mymemory.translated.net/get?q=' +
+        encodeURIComponent(title) + '&langpair=en|zh-CN';
+      var parse2 = function (text) {
+        try {
+          var d = JSON.parse(text);
+          var s = d && d.responseData && d.responseData.translatedText;
+          return (s && !/INVALID|QUERY LENGTH/i.test(s)) ? s : '';
+        } catch (e) { return ''; }
+      };
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET', url: url2, timeout: 8000,
+          onload: function (res) { done(parse2(res.responseText)); },
+          onerror: function () { done(''); },
+          ontimeout: function () { done(''); }
+        });
+      } else {
+        fetch(url2).then(function (r) { return r.text(); })
+          .then(function (t) { done(parse2(t)); })
+          .catch(function () { done(''); });
+      }
+    };
     if (typeof GM_xmlhttpRequest === 'function') {
       GM_xmlhttpRequest({
         method: 'GET',
         url: url,
         timeout: 8000,
-        onload: function (res) { done(parse(res.responseText)); },
-        onerror: function () { done(''); },
-        ontimeout: function () { done(''); }
+        onload: function (res) {
+          var s = parse(res.responseText);
+          if (s) done(s); else fallback();
+        },
+        onerror: fallback,
+        ontimeout: fallback
       });
     } else {
       fetch(url).then(function (r) { return r.text(); })
-        .then(function (t) { done(parse(t)); })
-        .catch(function () { done(''); });
+        .then(function (t) {
+          var s = parse(t);
+          if (s) done(s); else fallback();
+        })
+        .catch(fallback);
     }
   }
   function pumpTranslateQueue() {
@@ -3258,8 +3316,355 @@
     'thong':'丁字裤','bikini':'比基尼','swimsuit':'泳装','schoolgirl':'女学生',
     'college':'大学','dorm':'宿舍','shower':'淋浴','bath':'洗澡','pool':'泳池',
     'beach':'海滩','car':'车内','public':'公共场所','hidden-cam':'偷拍',
-    'spy':'偷拍','casting':'试镜','interview':'采访','reality':'真人秀'
+    'spy':'偷拍','casting':'试镜','interview':'采访','reality':'真人秀','and':'和','the':'这','with':'与'
   };
+
+  var TAG_WORD_ZH = {
+    amateur:'业余',anal:'肛交',ass:'屁股',asian:'亚洲',sex:'性爱',porn:'色情',
+    video:'视频',videos:'视频',teen:'少女',milf:'辣妈',creampie:'中出',
+    creampies:'中出',fuck:'操',fucking:'操',licking:'舔',fingering:'指交',
+    orgasm:'高潮',masturbation:'自慰',slut:'荡妇',whore:'妓女',queen:'女王',
+    play:'玩',machine:'机器',mouth:'嘴',pussy:'下体',eating:'吃',shaking:'抖',
+    bouncing:'弹',clapping:'拍',drop:'落',spreading:'掰开',worship:'崇拜',
+    natural:'天然',all:'全',girl:'女孩',girls:'女孩',woman:'女人',women:'女人',
+    man:'男人',men:'男人',boy:'男孩',wife:'妻子',husband:'丈夫',mom:'妈妈',
+    mother:'母亲',step:'继',sister:'姐妹',brother:'兄弟',daughter:'女儿',
+    father:'父亲',family:'家庭',home:'家里',homemade:'自制',real:'真实',
+    couple:'情侣',hot:'火辣',big:'大',small:'小',huge:'巨大',tight:'紧',
+    wet:'湿',young:'年轻',old:'老',mature:'成熟',blonde:'金发',brunette:'褐发',
+    redhead:'红发',black:'黑人',white:'白人',latina:'拉丁',japanese:'日本',
+    chinese:'中国',korean:'韩国',indian:'印度',arab:'阿拉伯',ebony:'黑人',
+    bbw:'肥胖',fat:'胖',chubby:'微胖',skinny:'瘦',slim:'苗条',tall:'高',
+    short:'矮',long:'长',hair:'头发',hairy:'多毛',bald:'光滑',shaved:'剃毛',
+    smooth:'光滑',fake:'假',boobs:'乳房',tits:'乳房',breasts:'乳房',
+    nipples:'乳头',butt:'屁股',legs:'腿',feet:'脚',foot:'脚',toes:'脚趾',
+    hands:'手',hand:'手',fingers:'手指',face:'脸',lips:'嘴唇',tongue:'舌头',
+    throat:'喉咙',deep:'深',dick:'阴茎',cock:'阴茎',cum:'精液',cumshot:'射颜',
+    swallow:'吞',sucking:'吸',suck:'吸',blowjob:'口交',handjob:'手交',
+    footjob:'足交',titjob:'乳交',doggystyle:'后入',cowgirl:'女上',riding:'骑',
+    missionary:'正常位',position:'姿势',hardcore:'硬核',softcore:'软色情',
+    lesbian:'女同',gay:'男同',bisexual:'双性恋',trans:'变性',shemale:'变性',
+    hentai:'动漫',anime:'动漫',cartoon:'卡通',animated:'动画',animation:'动画',
+    cosplay:'Cosplay',maid:'女仆',nurse:'护士',teacher:'教师',student:'学生',
+    school:'学校',schoolgirl:'女学生',college:'大学',office:'办公室',
+    uniform:'制服',bikini:'比基尼',lingerie:'内衣',stockings:'丝袜',
+    panties:'内裤',thong:'丁字裤',dress:'裙子',skirt:'短裙',heels:'高跟鞋',
+    massage:'按摩',oil:'油',oiled:'涂油',shower:'淋浴',bath:'洗澡',pool:'泳池',
+    beach:'海滩',car:'车里',public:'公共场所',outdoor:'户外',hotel:'酒店',
+    bedroom:'卧室',kitchen:'厨房',bathroom:'浴室',sofa:'沙发',bed:'床',
+    party:'派对',group:'群',threesome:'三人',orgy:'群P',gangbang:'群交',
+    interracial:'异族',cuckold:'出轨',hotwife:'淫妻',housewife:'人妻',
+    pregnant:'孕妇',tattoo:'纹身',glasses:'眼镜',piercing:'穿环',
+    bondage:'捆绑',bdsm:'BDSM',femdom:'调教',spanking:'打屁股',whipping:'鞭打',
+    voyeur:'偷拍',hidden:'隐藏',cam:'摄像头',webcam:'摄像头',casting:'试镜',
+    interview:'采访',reality:'真人秀',solo:'单人',alone:'独自',toys:'玩具',
+    toy:'玩具',dildo:'假阳具',vibrator:'振动棒',doll:'娃娃',fetish:'恋物',
+    feet:'足',armpit:'腋下',belly:'肚子',navel:'肚脐',back:'背',neck:'脖子',
+    kissing:'接吻',kiss:'吻',romantic:'浪漫',love:'爱',beautiful:'漂亮',
+    sexy:'性感',cute:'可爱',pretty:'漂亮',gorgeous:'美艳',perfect:'完美',
+    amazing:'惊艳',incredible:'惊艳',best:'最佳',top:'顶级',new:'新',
+    first:'第一次',time:'次',virgin:'处女',innocent:'清纯',shy:'害羞',
+    naughty:'调皮',dirty:'淫荡',filthy:'淫荡',nasty:'淫荡',kinky:'变态',
+    extreme:'极端',rough:'粗暴',hard:'用力',slow:'慢',fast:'快',loud:'大声',
+    moaning:'呻吟',screaming:'尖叫',crying:'哭',laughing:'笑',talking:'说话',
+    pov:'第一视角',closeup:'特写',close:'近',up:'上',view:'视角',
+    '3d':'3D','2d':'2D',hd:'高清',uhd:'超高清',vr:'VR',asmr:'ASMR',
+    japan:'日本',china:'中国',korea:'韩国',india:'印度',thai:'泰国',
+    thai:'泰国',vietnamese:'越南',filipina:'菲律宾',indonesian:'印尼',
+    russian:'俄罗斯',ukrainian:'乌克兰',german:'德国',french:'法国',
+    italian:'意大利',spanish:'西班牙',brazilian:'巴西',mexican:'墨西哥',
+    american:'美国',british:'英国',canadian:'加拿大',australian:'澳洲',
+    african:'非洲',egyptian:'埃及',turkish:'土耳其',iranian:'伊朗',
+    pakistani:'巴基斯坦',bangladeshi:'孟加拉',sri:'斯里',lankan:'兰卡',
+    tapes:'录像',tape:'录像',gape:'裂开',hook:'钩',clap:'拍',lick:'舔',
+    atp:'肛转阴',airtight:'三洞齐入',angel:'天使',anus:'肛门',anytime:'随时',
+    arabic:'阿拉伯语',argentina:'阿根廷',asia:'亚洲',movie:'电影',porno:'色情',
+    xxx:'色情',asshole:'肛门',worshiping:'崇拜',worshipping:'崇拜',
+    amazing:'惊艳',amiga:'朋友',amigo:'朋友',amante:'情人',amador:'业余',
+    amadora:'业余',athletic:'健美',body:'身材',average:'普通',height:'身高',
+    proportions:'比例',size:'尺寸',awkward:'尴尬',babe:'宝贝',babes:'宝贝',
+    babysitter:'保姆',bareback:'无套',barefoot:'光脚',balls:'睾丸',
+    deepthroat:'深喉',throatpie:'喉射',facial:'颜射',squirt:'喷水',
+    squirting:'喷水',pissing:'尿',pee:'尿',golden:'黄金',shower:'淋浴',
+    vomit:'呕吐',spit:'口水',saliva:'口水',sweat:'汗',smell:'气味',
+    tickling:'挠痒',tickle:'挠痒',wrestling:'摔跤',fight:'打架',
+    hypnotized:'催眠',hypnosis:'催眠',sleeping:'睡觉',sleep:'睡觉',
+    drunk:'醉酒',drugged:'迷药',forced:'强迫',rape:'强奸',blackmail:'勒索',
+    cheating:'出轨',caught:'被抓',secret:'秘密',hidden:'隐藏',spy:'偷拍',
+    and:'',with:'',to:'',the:'',of:'',in:'',on:'',a:'',my:'',her:'她的',
+    his:'他的',she:'她',he:'他',me:'我',you:'你',for:'',by:'',at:'',
+    /* 离线补全：2027-01-02 对 /tags 真实2000标签缺词951个全翻 */
+    "0":"零","1080p":"1080p","18":"18岁","amateursex":"业余性爱",
+    "amatuer":"业余","amature":"业余","analfuck":"肛交","analfucking":"肛交",
+    "analsex":"肛交","areolas":"乳晕","assfuck":"肛交","assfucking":"肛交",
+    "asslick":"舔肛","asslicking":"舔肛","asstomouth":"肛到口","athetic":"运动型",
+    "atm":"肛到口","atogm":"肛转她口","attraction":"吸引","audition":"试镜",
+    "aunty":"阿姨","backshots":"后入镜头","baitbus":"诱骗巴士","ball":"球",
+    "ballbusting":"踢蛋","balloon":"气球","bang":"猛干","bangbros":"BangBros",
+    "barcelona":"巴塞罗那","bathtub":"浴缸","bbc":"黑人巨根","bear":"熊男",
+    "beard":"胡子","beast":"野兽","beauty":"美女","beef":"牛肉",
+    "beefy":"壮实","behind":"幕后","bhabhi":"嫂子","bigass":"大屁股",
+    "bigboobs":"大胸","bigcock":"大鸡巴","bigdick":"大鸡巴","bigtits":"大奶",
+    "bisex":"双性恋","bitch":"婊子","bizarre":"怪异","bj":"口交",
+    "blackcock":"黑鸡巴","blackhair":"黑发","blacksonboys":"BlacksOnBoys","blackwoman":"黑女",
+    "blindfold":"蒙眼","blond":"金发","blondhair":"金发","blow":"吹",
+    "blowbang":"群口交","blowing":"口交中","blows":"口交","blue":"蓝色",
+    "bodysuit":"连体衣","boots":"靴子","booty":"屁股","boquete":"口交",
+    "boss":"老板","bottom":"受","bound":"捆绑","boyfriend":"男友",
+    "boyporn":"男孩色情","boysporn":"男孩色情","bra":"胸罩","braces":"牙套",
+    "branquinha":"白嫩妞","brasil":"巴西","brasileira":"巴西女","brasileiro":"巴西男",
+    "bratty":"任性","brazil":"巴西","brazzers":"Brazzers","breath":"呼吸",
+    "breeding":"内射繁育","bribe":"贿赂","bro":"兄弟","broken":"破碎",
+    "brokenboys":"破碎男孩","bros":"兄弟","brown":"棕色","brownhair":"棕发",
+    "bts":"幕后花絮","bubble":"泡泡","bubbles":"泡泡","buceta":"阴户",
+    "buddies":"伙伴","buff":"健壮","bukkake":"群射","bunda":"屁股",
+    "bus":"公交车","bush":"阴毛","busty":"丰胸","buttfucking":"肛交",
+    "button":"按钮","bwc":"白人巨根","cachonda":"骚女","cage":"笼子",
+    "caiu":"流出","calcinha":"内裤","caliente":"火辣","camel":"骆驼",
+    "camera":"镜头","camgirl":"直播女","camisinha":"安全套","camporn":"直播黄片",
+    "camshow":"直播秀","canada":"加拿大","casada":"已婚女","casal":"情侣",
+    "caseiro":"自制","casero":"自制","caseros":"自制","cash":"现金",
+    "caucasian":"白人","cbt":"阴囊折磨","cdzinha":"小伪娘","celeb":"名人",
+    "celebrity":"名人","cellulite":"橘皮纹","certified":"认证","cfnm":"女穿男裸",
+    "chastity":"贞操","chat":"聊天","chaturbate":"Chaturbate","cheat":"出轨",
+    "cheerleader":"拉拉队","chick":"小妞","chicks":"小妞们","chile":"智利",
+    "chilena":"智利女","christmas":"圣诞","chupada":"口交","chupando":"正在口交",
+    "circular":"圆形","circumcised":"割包皮","class":"课堂","classic":"经典",
+    "classroom":"教室","classy":"优雅","climax":"高潮","clinic":"诊所",
+    "clips":"片段","clit":"阴蒂","clitty":"小阴蒂","clothed":"穿衣",
+    "clothes":"衣服","club":"俱乐部","cocksucker":"口交者","cocksuckers":"口交者",
+    "cocksucking":"口交","coed":"女学生","coeds":"女学生","cogiendo":"正在做爱",
+    "colegiala":"女学生","collar":"项圈","colombia":"哥伦比亚","colombian":"哥伦比亚人",
+    "colombiana":"哥伦比亚女","coming":"要射了","commented":"评论","compilation":"合集",
+    "condom":"安全套","contest":"比赛","control":"控制","cop":"警察",
+    "core":"硬核","corno":"绿帽男","cornudo":"绿帽男","coroa":"熟女",
+    "corrida":"射精","corset":"束腰","costume":"服装","costumes":"服装",
+    "couch":"沙发","cougar":"熟女","cougars":"熟女","country":"乡村",
+    "covered":"戴套","crack":"臀缝","crazy":"疯狂","cream":"奶油",
+    "creamy":"浓稠","creep":"猥琐男","crossdresser":"异装者","cub":"小熊男",
+    "cuck":"绿帽男","cuckquean":"绿帽女","culo":"屁股","culona":"大臀女",
+    "culonas":"大臀女","cuminmouth":"口内射精","cumload":"满精","cumming":"射精中",
+    "cunnilingus":"舔阴","cunt":"阴户","cunts":"小穴","curious":"好奇",
+    "curly":"卷发","curves":"曲线","curvy":"曲线丰满","cut":"割过",
+    "cutie":"小可爱","cuzinho":"小屁眼","czech":"捷克","dad":"爸爸",
+    "daddy":"干爹","dance":"舞蹈","dancing":"跳舞","dap":"双穴肛交",
+    "daring":"大胆","dark":"黑暗","dating":"约会","ddf":"DDF",
+    "defloration":"破处","deflowered":"已破处","degradation":"羞辱","delicia":"尤物",
+    "denial":"禁高潮","depraved":"堕落","desi":"南亚人","destroyed":"操坏",
+    "deutsch":"德语","deutsche":"德国女","dicksucking":"口交","dilf":"熟男爸爸",
+    "doctor":"医生","doggie":"后入式","doggy":"狗爬式","dom":"主人",
+    "domina":"女主人","dominant":"主导","dominated":"被主导","domination":"支配",
+    "dominatrix":"女主人","door":"门","dotado":"大根男","double":"双",
+    "doublepenetration":"双插","dp":"双插","dpp":"双插阴道","drinking":"喝",
+    "dripping":"滴水","drooling":"流口水","dudes":"男人","duro":"硬的",
+    "dyke":"女同","easy":"好上手","eater":"食者","ecchi":"轻色情",
+    "edging":"寸止","ejaculation":"射精","emo":"Emo","en":"在",
+    "encouragement":"鼓励","english":"英语","enhanced":"增强","enjoying":"享受",
+    "enthusiastic":"热情","erogames":"色情游戏","eroge":"色情游戏","erotic":"情色",
+    "erotica":"情色","espanol":"西班牙语","esposa":"妻子","euro":"欧洲",
+    "eurobabe":"欧洲美女","european":"欧洲人","eurosex":"欧洲性爱","ever":"曾经",
+    "ex":"前任","exercise":"锻炼","exgf":"前女友","exhibition":"露出",
+    "exhibitionist":"露出癖","exotic":"异域","eyes":"眼睛","facefuck":"插嘴",
+    "facesitting":"坐脸","fantasy":"幻想","farting":"放屁","farts":"屁",
+    "fellatio":"口交","female":"女性","femboy":"伪娘","feminine":"女性化",
+    "feminization":"女性化","ffm":"两女一男","filled":"灌满","filming":"拍摄",
+    "financial":"金融","findom":"金融支配","finger":"手指","fingernails":"指甲",
+    "fishnet":"渔网袜","fishnets":"渔网袜","fist":"拳头","fit":"健美",
+    "fitness":"健身","flaca":"瘦女","flashing":"露出","flat":"平胸",
+    "flexible":"柔韧","flogging":"鞭打","food":"食物","footfetish":"足控",
+    "forbidden":"禁忌","foreplay":"前戏","foreskin":"包皮","forest":"森林",
+    "foursome":"四人行","francaise":"法国女","france":"法国","freak":"怪癖者",
+    "free":"免费","freeuse":"任意使用","friend":"朋友","friends":"朋友",
+    "from":"来自","front":"前面","ftv":"FTV","fucked":"被操",
+    "fun":"乐趣","funk":"放克","funny":"搞笑","futa":"扶她",
+    "futanari":"扶她","gag":"堵嘴","gagging":"干呕","gal":"女孩",
+    "game":"游戏","gameplay":"玩法","gang":"团伙","gaping":"张开",
+    "gayclips":"男同片段","gaydudes":"男同男","gayemo":"男同emo","gayfuck":"男同性交",
+    "gayhardcore":"男同硬核","gaypawn":"男同典当","gayporn":"男同色情","gaysex":"男同性爱",
+    "geek":"宅男","gemendo":"呻吟","gemidos":"呻吟","germany":"德国",
+    "get":"得到","gets":"得到","getting":"得到","ghetto":"贫民区",
+    "giant":"巨大","giantess":"女巨人","gilf":"熟奶奶","ginger":"红发",
+    "girlfriend":"女友","girlsfucking":"女孩性爱","girly":"少女","glam":"华丽",
+    "glamcore":"魅惑风","glamour":"魅力","glass":"玻璃","glory":"荣耀",
+    "gloryhole":"隔墙洞","gloryholes":"寻欢洞","gloves":"手套","goddess":"女神",
+    "gonzo":"主观视角","gorda":"胖女","gordibuena":"丰满美女","gordinha":"小胖妹",
+    "gordita":"小胖妹","gostosa":"性感女","gostoso":"性感男","goth":"哥特",
+    "gozada":"射出","gozando":"高潮中","grande":"大","grandma":"祖母",
+    "grandpa":"祖父","granny":"老奶奶","great":"很棒","green":"绿色",
+    "groupsex":"群交","guru":"大师","guy":"男人","guys":"小伙们",
+    "gym":"健身房","halloween":"万圣节","handcuffs":"手铐","handsfree":"不用手",
+    "handsome":"帅哥","hardcoresex":"硬核性爱","hardon":"勃起","hardsex":"激烈性爱",
+    "having":"正在","head":"头","heavily":"重重地","hermosa":"美女",
+    "hetero":"异性恋","high":"高","highheels":"高跟鞋","hijab":"头巾",
+    "hindi":"印地语","hips":"臀部","hispanic":"西语裔","hole":"洞",
+    "homevideo":"家庭录像","hood":"兜帽","hooker":"妓女","horny":"发情",
+    "hospital":"医院","hotfuck":"火辣性爱","hotporn":"火辣色情","hottie":"尤物",
+    "hugecock":"巨根","humiliation":"羞辱","humiliatrix":"羞辱女王","hung":"大家伙",
+    "hungarian":"匈牙利","hunk":"猛男","hunks":"猛男","hymen":"处女膜",
+    "impregnation":"受孕","indonesia":"印尼","indoor":"室内","infiel":"出轨的",
+    "ink":"纹身","inked":"有纹身","innie":"内陷穴","insane":"疯狂",
+    "insertion":"插入","inside":"里面","intense":"激烈","interacial":"跨种族",
+    "interactive":"互动","inverted":"内翻","italy":"意大利","jav":"日式AV",
+    "jeans":"牛仔裤","jerk":"撸管","jerking":"撸管","jerkoff":"撸管",
+    "jizz":"精液","job":"工作","jobs":"工作","jock":"体育男",
+    "jocks":"运动男","jockstrap":"运动护裆","joi":"撸管指导","joven":"青年",
+    "jovencita":"小姑娘","juicy":"多汁","kingdom":"王国","kink":"特殊癖好",
+    "labia":"阴唇","lady":"女士","ladyboy":"人妖","large":"大",
+    "largedick":"大屌","latex":"乳胶","latin":"拉丁","latino":"拉丁男",
+    "leather":"皮革","leche":"精液","leggings":"紧身裤","les":"女同",
+    "lesbiansex":"女同性爱","lesbo":"女同","lesbos":"女同们","lets":"让我们",
+    "letsdoeit":"LetsDoeIt","lez":"女同","lezbi":"女同","lezdom":"女同调教",
+    "light":"光","lima":"利马","linda":"美女","lines":"痕迹",
+    "lipstick":"口红","liquid":"液体","little":"小的","live":"直播",
+    "livecam":"网络直播","living":"生活","locations":"地点","loira":"金发女",
+    "loose":"松","loser":"失败者","lover":"情人","lube":"润滑液",
+    "macho":"猛男","madura":"熟女","magic":"魔法","making":"做",
+    "male":"男性","maledom":"男主调教","mamada":"口交","mamadas":"口交",
+    "mamando":"口交中","manga":"漫画","married":"已婚","mask":"面具",
+    "masseur":"男按摩师","masseuse":"女按摩师","massive":"巨大","master":"主人",
+    "masterbate":"自慰","masturbacion":"自慰","masturbate":"自慰","masturbating":"自慰",
+    "meaty":"肉感","medic":"医护","medical":"医疗","medium":"中等",
+    "menage":"三人行","messy":"脏乱","mexicana":"墨西哥女","mexico":"墨西哥",
+    "miami":"迈阿密","milfporn":"熟女色情","military":"军人","milk":"奶",
+    "miniskirt":"迷你裙","mistress":"女主","mmf":"两男一女","moan":"呻吟",
+    "mobile":"手机","model":"模特","mofos":"MOFOS","mommy":"妈咪",
+    "money":"钱","moneytalks":"金钱万能","monster":"巨物","monstercock":"巨根",
+    "morena":"深肤女","moreno":"深肤男","motel":"汽车旅馆","mouthful":"满口",
+    "mujer":"女人","multiple":"多个","muscle":"肌肉","muscles":"肌肉",
+    "muscular":"肌肉男","music":"音乐","muslim":"穆斯林","na":"在",
+    "nails":"指甲","naked":"裸体","nalgona":"大屁股女","namorada":"女朋友",
+    "naturaltits":"原生胸","negao":"黑人壮汉","negra":"黑人女","negro":"黑人男",
+    "nerd":"书呆子","net":"网络","netorare":"寝取","newbie":"新手",
+    "next":"隔壁","nice":"不错","nigeria":"尼日利亚","ninfeta":"少女",
+    "nipple":"乳头","no":"不","nose":"鼻子","novel":"小说",
+    "novia":"女朋友","novice":"新手","novinha":"小姑娘","novinho":"小伙子",
+    "nude":"裸体","nudes":"裸照","nuru":"凝胶按摩","nurugel":"滑溜凝胶",
+    "nurumassage":"滑溜按摩","nylon":"尼龙","nylons":"尼龙袜","off":"脱下",
+    "officer":"警官","older":"更年长","oldvsyoung":"老少对决","oldyoung":"老少",
+    "one":"一个","onion":"洋葱","only":"仅","oppai":"巨乳",
+    "oral":"口交","oralsex":"口交","orgame":"高潮","orgasmo":"高潮",
+    "orgasmus":"高潮","oriental":"东方人","outfit":"服装","outie":"外翻穴",
+    "outinpublic":"公开场所","outside":"户外","pain":"疼痛","paja":"手淫",
+    "pale":"苍白","panty":"内裤","pantyhose":"连裤袜","pareja":"情侣",
+    "park":"公园","parody":"戏仿","pasivo":"被动方","passion":"激情",
+    "passionate":"热情","passivo":"被动方","pau":"鸡巴","pauzudo":"大屌男",
+    "pawg":"大屁股白女","pawn":"典当","pawnshop":"当铺","pay":"付费",
+    "pc":"电脑","pear":"梨","peeping":"偷窥","pegging":"反向肛交",
+    "peituda":"大胸女","pendeja":"蠢货女","pene":"阴茎","penetration":"插入",
+    "penis":"阴茎","people":"人们","perfil":"个人主页","perra":"母狗",
+    "perrito":"后入式","peru":"秘鲁","peruana":"秘鲁女","pervert":"变态",
+    "perverted":"变态的","petite":"娇小","phat":"翘臀","photo":"照片",
+    "physicalexamination":"体检","physicals":"体检","pickup":"搭讪","pie":"派",
+    "pierced":"穿孔","pig":"猪","pigtails":"双马尾","pija":"阴茎",
+    "piledriver":"打桩式","pinay":"菲律宾女","pink":"粉嫩","piss":"尿",
+    "playboy":"花花公子","plug":"肛塞","plump":"丰满","plumper":"丰满女",
+    "point":"点","police":"警察","polla":"阴茎","pornstar":"色情明星",
+    "pornstars":"色情明星","porra":"精液","pounding":"猛插","price":"价格",
+    "prima":"表妹","princess":"公主","private":"私密","profile":"资料页",
+    "prolapse":"脱垂","prostitute":"妓女","puba":"普巴","puffy":"肿胀",
+    "puke":"呕吐","pump":"抽动","punheta":"手淫","punish":"惩罚",
+    "punished":"受罚","punishing":"惩罚","punishment":"惩罚","punk":"朋克",
+    "pussyfucking":"操小穴","pussylicking":"舔阴","pussysex":"阴道性交","puta":"婊子",
+    "putinha":"小婊子","putita":"小婊子","rabuda":"大臀女","raw":"无套",
+    "realamateur":"真素人","realsex":"真做","rebolando":"扭臀","red":"红色",
+    "relationship":"关系","relax":"放松","republic":"共和国","retro":"复古",
+    "reverse":"反向","reversecowgirl":"反向骑乘","rica":"性感女","rico":"有钱男",
+    "ride":"骑乘","rimjob":"舔肛","rimming":"舔肛","risky":"危险",
+    "rola":"鸡巴","role":"角色","roleplay":"角色扮演","rookie":"新手",
+    "room":"房间","roommate":"室友","rope":"绳子","roughsex":"粗暴性爱",
+    "round":"圆润","rub":"摩擦","rubbing":"摩擦","rubia":"金发女",
+    "ruined":"毁掉","rule34":"34法则","safada":"淫荡女","safado":"淫荡男",
+    "sagging":"下垂","saggy":"下垂","sapphic":"女同","sapphicerotica":"女同情色",
+    "satin":"缎面","scenes":"场景","scissoring":"剪刀式","secretary":"秘书",
+    "seduction":"诱惑","sem":"没有","semen":"精液","sensual":"性感",
+    "sentando":"骑坐","sexo":"性爱","sextape":"性爱录像","sextoy":"情趣玩具",
+    "sfm":"源氏动画","shape":"身材","shavedpussy":"无毛小穴","shaving":"剃毛",
+    "shoes":"鞋子","shoot":"拍摄","shop":"店铺","shoplift":"商店盗窃",
+    "shoplifter":"商店窃贼","shoplifting":"商店盗窃","shoplyfter":"商店窃贼","shorthair":"短发",
+    "shot":"一发","show":"表演","side":"侧面","siririca":"女自慰",
+    "sis":"姐妹","sissification":"娘化调教","sissy":"伪娘","sitting":"坐着",
+    "sized":"尺寸","skin":"皮肤","slapping":"拍打","slave":"奴隶",
+    "slimthick":"瘦而丰满","sloppy":"湿滑","slutty":"荡妇","smalltits":"小乳",
+    "smoking":"抽烟","sneakers":"运动鞋","sniffing":"嗅闻","soapy":"肥皂泡",
+    "socks":"袜子","soles":"脚底","soloboy":"独自男孩","son":"儿子",
+    "southern":"南方","spa":"水疗","spacious":"宽敞","spain":"西班牙",
+    "spank":"打屁股","special":"特别","speculum":"扩阴器","sperm":"精子",
+    "spinner":"娇小女孩","spitting":"吐口水","spoon":"勺抱式","spooning":"勺式",
+    "sports":"运动","spreadeagle":"大字张开","spycam":"针孔偷拍","squirter":"潮吹女",
+    "squirters":"喷潮女","ssbbw":"超胖女","stallion":"种马","standing":"站立",
+    "states":"州","stealing":"偷窃","stepbro":"继兄弟","stepbrother":"继兄弟",
+    "stepdad":"继父","stepdaddy":"继父","stepdaughter":"继女","stepfamily":"重组家庭",
+    "stepfantasy":"继亲幻想","stepfather":"继父","stepmom":"继母","stepmommy":"继母",
+    "stepmother":"继母","stepsiblings":"继亲手足","stepsis":"继姐妹","stepsister":"继姐妹",
+    "stepson":"继子","story":"故事","storyline":"剧情线","straight":"异性恋",
+    "stranger":"陌生人","strap":"绑带","strapon":"穿戴假屌","straps":"吊带",
+    "street":"街道","stretching":"拉伸","strip":"脱衣","stripper":"脱衣舞者",
+    "stripping":"脱衣","striptease":"脱衣舞","stroking":"撸动","stud":"猛男",
+    "studs":"种马","style":"风格","sub":"臣服者","submission":"臣服",
+    "submissive":"顺从","suckers":"吸吮者","suckingcock":"吸鸡巴","suckingdick":"吸鸡巴",
+    "super":"超级","suruba":"群交","swap":"交换","sweet":"甜美",
+    "swimming":"游泳","swing":"秋千","swinger":"换偶者","swingers":"换偶人群",
+    "swollen":"肿胀","symmetrical":"对称","t":"T","taboo":"禁忌",
+    "talk":"谈话","talks":"谈话","tan":"古铜色","tanga":"丁字裤",
+    "tanned":"晒黑","tantric":"密宗","tats":"纹身","tattooed":"纹身",
+    "tease":"挑逗","teasing":"挑逗","teenage":"青少年","teenager":"青少年",
+    "teenie":"少女","teenies":"少女们","teenporn":"少女色情","teensex":"少女做爱",
+    "tesao":"性欲","tetas":"奶子","tetona":"大奶女","textual":"文字",
+    "tgirl":"跨性别女","thailand":"泰国","thick":"丰满","thief":"小偷",
+    "thot":"荡妇","threeway":"三人行","thug":"混混","thugs":"恶棍",
+    "tied":"被绑","tiny":"娇小","tit":"奶子","titfuck":"乳交",
+    "titties":"奶子","titty":"奶子","toe":"脚趾","toilet":"厕所",
+    "tone":"色调","topless":"露胸","total":"全部","trade":"交易",
+    "training":"调教","trannies":"跨性别者","tranny":"变性人","transexual":"变性者",
+    "transgender":"跨性别","transvestite":"异装者","trap":"伪娘","travesti":"跨性别女",
+    "tribbing":"磨豆腐","tribute":"致敬","tricked":"被骗","trimmed":"修剪",
+    "trio":"三人组","ts":"变性人","tugging":"拉扯","twerk":"抖臀舞",
+    "twerking":"抖臀","twink":"小鲜肉","twinks":"小鲜肉","twinkstudios":"小鲜肉片厂",
+    "uncut":"未割包皮","underwear":"内衣","united":"联合","unshaved":"未剃毛",
+    "upskirt":"裙底偷拍","usa":"美国","use":"使用","vagina":"阴道",
+    "vaginal":"阴道","vecina":"女邻居","venezolana":"委内瑞拉女","verga":"鸡巴",
+    "vergon":"大鸡巴","verificado":"已认证","verification":"验证","verified":"已验证",
+    "very":"非常","vidz":"视频","vietnam":"越南","vintage":"复古",
+    "virginity":"处子之身","visual":"视觉","voluptous":"丰满","vs":"对决",
+    "waist":"腰部","walkthrough":"攻略","wand":"魔杖","wank":"手淫",
+    "wanking":"手淫","water":"水","watersports":"尿戏","web":"网络",
+    "webcamshow":"摄像头秀","weird":"奇怪","whatsapp":"WhatsApp","whip":"鞭子",
+    "who":"谁","wide":"宽","wild":"狂野","workout":"健身",
+    "xnxx":"XNXX","xvideo":"X视频","xvideos":"XVideos","yiff":"兽人色情",
+    "yoga":"瑜伽","yummy":"诱人","zorra":"荡妇",
+  };
+  function tagWordZh(w) {
+    if (Object.prototype.hasOwnProperty.call(TAG_WORD_ZH, w)) return TAG_WORD_ZH[w];
+    return TAG_WORD_ZH[w.replace(/s$/, '')] ||
+      TAG_WORD_ZH[w.replace(/ing$/, '')] ||
+      TAG_WORD_ZH[w.replace(/ed$/, '')] || TAG_ZH_EXTRA[w];
+  }
+  function composeTagZh(slug) {
+    var parts = slug.split('-').filter(Boolean);
+    // 连写词拆分：blackwoman -> black+woman（最长匹配，递归）
+    if (parts.length === 1 && tagWordZh(parts[0]) === undefined && parts[0].length > 5) {
+      var w = parts[0];
+      for (var cut = w.length - 3; cut >= 3; cut--) {
+        var head = tagWordZh(w.slice(0, cut));
+        if (head === undefined) continue;
+        var tail = composeTagZh(w.slice(cut));
+        if (tail) return head + tail;
+        var tailZh = tagWordZh(w.slice(cut));
+        if (tailZh !== undefined) return head + tailZh;
+      }
+      return '';
+    }
+    if (parts.length < 2) return '';
+    var out = [], known = 0;
+    for (var i = 0; i < parts.length; i++) {
+      var zh = tagWordZh(parts[i]);
+      if (zh === undefined) zh = composeTagZh(parts[i]);
+      if (zh) { known++; out.push(zh); }
+      else if (zh === '') { /* 已知空译（介词等）跳过 */ known++; }
+      else out.push(parts[i]); // 未知词保留原文，其余照翻，不整条放弃
+    }
+    return known ? out.join('') : '';
+  }
   function tagZhDict() {
     var dict = {};
     SITE_CATEGORIES.concat(EXTRA_CATEGORIES).forEach(function (pair) {
@@ -3421,6 +3826,57 @@
       paintTagBlockBtn(btn, tagIsBlocked(slug, settings));
     });
   }
+  /* 标签批量网络翻译：离线词典外的未知新标签攒一批(40个)一次请求，
+     6 批并发，译完写持久缓存(上限6000)；失败按原重试逻辑。 */
+  var tagBatchPending = [];
+  var tagBatchBusy = 0;
+  var tagBatchTimer = null;
+  function flushTagBatch() {
+    tagBatchTimer = null;
+    while (tagBatchBusy < 6 && tagBatchPending.length) {
+      var jobs = tagBatchPending.splice(0, 40);
+      tagBatchBusy++;
+      (function (jobs) {
+        var q = jobs.map(function (j) { return j.slug.replace(/[-_]+/g, ' '); }).join('\n');
+        var url = 'https://translate.googleapis.com/translate_a/single' +
+          '?client=gtx&sl=en&tl=zh-CN&dt=t&q=' + encodeURIComponent(q);
+        var done = function (text) {
+          tagBatchBusy--;
+          var lines = [];
+          try {
+            var data = JSON.parse(text);
+            lines = (data[0] || []).map(function (p) { return p[0] || ''; })
+              .join('').split('\n');
+          } catch (e) {}
+          if (lines.length === jobs.length) {
+            jobs.forEach(function (j, idx) {
+              var zh = (lines[idx] || '').trim();
+              if (zh) { loadTranslateCache()['tag:' + j.slug] = zh; j.apply(zh); }
+              else if (j.onFail) j.onFail();
+            });
+            saveTranslateCache();
+          } else {
+            jobs.forEach(function (j) { if (j.onFail) j.onFail(); });
+          }
+          flushTagBatch();
+        };
+        if (typeof GM_xmlhttpRequest === 'function') {
+          GM_xmlhttpRequest({ method: 'GET', url: url, timeout: 10000,
+            onload: function (res) { done(res.responseText); },
+            onerror: function () { done(''); },
+            ontimeout: function () { done(''); } });
+        } else {
+          fetch(url).then(function (r) { return r.text(); }).then(done)
+            .catch(function () { done(''); });
+        }
+      })(jobs);
+    }
+  }
+  function queueTagBatch(job) {
+    tagBatchPending.push(job);
+    if (tagBatchPending.length >= 40) flushTagBatch();
+    else if (!tagBatchTimer) tagBatchTimer = setTimeout(flushTagBatch, 60);
+  }
   function translateTagsPage() {
     if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
     if (!blockSettings().translate) return;
@@ -3451,32 +3907,33 @@
       if (!slug || isTagIndexSlug(slug) || !/[a-zA-Z]/.test(slug)) return;
       // 词典/缓存立即显示，不等观察器和网络（旧版取 a 首个文本节点，
       // 但标签名在 <b> 里、后面还带数量，词典永远对不上）
-      var zh = dict[slug] || dict[slug.replace(/-/g, '_')];
+      var zh = dict[slug] || dict[slug.replace(/-/g, '_')] || tagWordZh(slug) || composeTagZh(slug);
       if (zh) { a.dataset.xvTagTranslated = '1'; showZh(a, zh); return; }
       var cached = loadTranslateCache()['tag:' + slug];
       if (cached) { a.dataset.xvTagTranslated = '1'; showZh(a, cached); return; }
       var retryAt = Number(a.dataset.xvTagRetryAt || 0);
       if (retryAt && Date.now() < retryAt) return;
       a.dataset.xvTagTranslated = '1';
-      translateQueue.push({
-        title: slug.replace(/[-_]+/g, ' '),
-        apply: function (translated) {
-          if (!translated) return;
-          loadTranslateCache()['tag:' + slug] = translated;
-          saveTranslateCache();
-          showZh(a, translated);
-        },
+      queueTagBatch({
+        slug: slug,
+        apply: function (translated) { showZh(a, translated); },
         onFail: function () {
           delete a.dataset.xvTagTranslated;
-          a.dataset.xvTagRetryAt = String(Date.now() + 60000);
+          var tries = Number(a.dataset.xvTagTries || 0) + 1;
+          a.dataset.xvTagTries = String(tries);
+          a.dataset.xvTagRetryAt = String(Date.now() + 15000);
+          if (tries < 4) {
+            setTimeout(function () {
+              if (document.contains(a)) translateOne(a);
+            }, 15000);
+          }
         }
       });
-      pumpTranslateQueue();
     }
     // 词典/缓存命中的全部立即显示；其余可见区附近再走翻译队列
     links.forEach(function (a) {
       var slug = rawSlug(a);
-      if (dict[slug] || dict[slug.replace(/-/g, '_')] ||
+      if (dict[slug] || dict[slug.replace(/-/g, '_')] || tagWordZh(slug) || composeTagZh(slug) ||
           loadTranslateCache()['tag:' + slug]) translateOne(a);
     });
     if (typeof IntersectionObserver === 'function') {
@@ -3489,7 +3946,7 @@
               translateOne(entry.target);
             }
           });
-        }, { rootMargin: '600px 0px' });
+        }, { rootMargin: '1200px 0px' });
       }
       links.forEach(function (a) {
         if (a.dataset.xvTagTranslated || a.dataset.xvTagObserved) return;
