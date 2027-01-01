@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.61
+// @version      3.9.63
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -462,6 +462,19 @@
     var t = ' ' + String(text || '').toLowerCase().replace(/[_-]+/g, ' ') + ' ';
     var i;
     var bs = blockSettings();
+    // 自定义词是用户明确屏蔽，先判：不能被 AI/动漫等分类 kind 挡住，
+    // 否则已看/待下豁免分类时会把自定义词命中的也放出来
+    var custom = bs.custom;
+    for (i = 0; i < custom.length; i++) {
+      if (!custom[i]) continue;
+      var cw = String(custom[i]).toLowerCase().replace(/[_-]+/g, ' ').trim();
+      if (!cw) continue;
+      if (/^[a-z0-9 ]+$/.test(cw)) {
+        // 英文词按词边界判：屏蔽 ass 不能把 class / massage 一起藏了
+        var esc = cw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ +/g, '\\s+');
+        if (new RegExp('(^|[^a-z0-9])' + esc + '([^a-z0-9]|$)').test(t)) return 'custom';
+      } else if (t.indexOf(cw) !== -1) return 'custom';
+    }
     // 逐项查开关：关了 AI 还开着动漫时，标题里两个词都有也要判动漫，
     // 不能先命中关掉的那项就把后面的判定全挡住。
     // AI/肥胖/黑人跟分类是同一个开关，还受分类总开关管。
@@ -508,17 +521,6 @@
       if (selCats.indexOf('gay') !== -1 && /[^a-z]gay[^a-z]/.test(t)) return 'category';
     }
     if (bs.blockCensored && isCensoredText(t)) return 'censored';
-    var custom = bs.custom;
-    for (i = 0; i < custom.length; i++) {
-      if (!custom[i]) continue;
-      var cw = String(custom[i]).toLowerCase().replace(/[_-]+/g, ' ').trim();
-      if (!cw) continue;
-      if (/^[a-z0-9 ]+$/.test(cw)) {
-        // 英文词按词边界判：屏蔽 ass 不能把 class / massage 一起藏了
-        var esc = cw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ +/g, '\\s+');
-        if (new RegExp('(^|[^a-z0-9])' + esc + '([^a-z0-9]|$)').test(t)) return 'custom';
-      } else if (t.indexOf(cw) !== -1) return 'custom';
-    }
     return null;
   }
 
@@ -664,17 +666,22 @@
     return !!(bs.categoryBlock && (bs.categories.length || bs.customCategories.length)) ||
       bs.blockCensored;
   }
-  function queueCategoryCheck(id, pageUrl) {
+  function queueCategoryCheck(id, pageUrl, prio) {
     if (!id || catQueued.has(id) || loadCatCache()[id]) return;
     if (!catCheckWanted()) return;
     var until = catFailUntil.get(id) || 0;
     if (until > Date.now()) return;
     catQueued.add(id);
-    catQueue.push({ id: id, url: pageUrl });
+    // 离视口近的先查：屏蔽多时队列里几百张，按排队顺序查的话
+    // 眼前这屏要等很久才判完，补页也跟着慢
+    var job = { id: id, url: pageUrl, prio: prio == null ? 1e9 : prio };
+    var at = catQueue.length;
+    while (at > 0 && catQueue[at - 1].prio > job.prio) at--;
+    catQueue.splice(at, 0, job);
     pumpCategoryQueue();
   }
   function pumpCategoryQueue() {
-    while (catActive < 6 && catQueue.length) {
+    while (catActive < 10 && catQueue.length) { // 并发 6->10，屏蔽多时分类判定跟得上补页
       var job = catQueue.shift();
       if (!catCheckWanted()) { catQueued.delete(job.id); continue; }
       catActive++;
@@ -701,7 +708,7 @@
             // 重试期间保留 catQueued 占位，不然重判又排一份进来重复查
             setTimeout(function () {
               catQueue.push(job); pumpCategoryQueue();
-            }, 3000 * job.tries);
+            }, 700 * job.tries); // 重试间隔缩短，别一张卡拖住整屏判定
           } else {
             catQueued.delete(job.id);
             // 负缓存退避 10 分钟起，连续失败越久（上限 1 小时）
@@ -767,6 +774,20 @@
     if (kind === 'quality' || kind === 'views' || kind === 'old') return true;
     if (kind === 'downloaded') return true;
     return true; // 自定义词一直生效
+  }
+
+  // 已看/待下只能豁免分类、标签和筛选类 kind；作者屏蔽、RED、
+  // 自定义词、隐藏已下载、重复是明确屏蔽，优先级更高，不豁免
+  function isExemptibleKind(kind) {
+    switch (kind) {
+      case 'ai': case 'anime': case 'elderly': case 'fat': case 'ebony':
+      case 'category': case 'censored':
+      case 'notfav': case 'duration': case 'quality': case 'views':
+      case 'old': case 'only':
+        return true;
+      default:
+        return false;
+    }
   }
 
   function matchesOnlyWords(text) {
@@ -1018,9 +1039,9 @@
       // 下过的不再显示待下（关了已下载开关也一样）
       var isPendingNow = !isDoneNow &&
         authorKeyHit(pendingAuthorKeys, authorSlug, authorName);
-      // 豁免优先显示：待下作者没下过的、看过的视频不被任何 kind 隐藏
-      // （分类/标题/作者/筛选/隐藏已下载都让路），徽标照常；
-      // 广告和 RED 推广容器是另一套标记，不受豁免影响
+      // 豁免只对分类/标签/筛选：待下作者没下过的、看过的视频不被
+      // 这类 kind 隐藏；作者被明确屏蔽（哪怕挂着已看标/待下）、RED、
+      // 自定义词、隐藏已下载仍隐藏，见 isExemptibleKind
       var exemptShow = isWatchedNow || isPendingNow;
       safe(function () {
         markWatchedBadge(block, settings.watchedMark && isWatchedNow);
@@ -1061,23 +1082,33 @@
       // 隐藏已下载（用户 2027-01-02）：主页/列表去掉下过的，作者新更新
       // 没下过不在已下载记录里，正常显示；作者主页豁免（author 放行，
       // 这里也显式跳过）。下完 markDownloaded 会重判，卡片随即消失。
-      if (!isBlockedKind(kind) && settings.hideDownloaded && !author &&
+      if ((!isBlockedKind(kind) || isExemptibleKind(kind)) && settings.hideDownloaded && !author &&
           downloaded.has(videoIdFromHref(videoUrl))) kind = 'downloaded';
       if (!isBlockedKind(kind) && !author && !exemptShow &&
           (blockedCats.size || settings.blockCensored)) {
         var vid = videoIdFromHref(videoUrl);
         var vcats = catCacheNow[vid];
         if (vcats) {
+          delete block.dataset.xvCatPending;
           if (vcats.some(function (c) { return blockedCats.has(c); })) kind = 'category';
           else if (settings.blockCensored &&
               isCensoredText(vcats.join(' '))) kind = 'censored';
         } else {
-          queueCategoryCheck(vid, pageUrl);
+          // 作者/标题/自定义词/筛选已判隐藏的卡走不到这里（kind 已是
+          // 屏蔽类），不浪费分类查询；剩下的按离视口远近排队
+          block.dataset.xvCatPending = '1';
+          var rectTop = 1e9;
+          try {
+            rectTop = Math.abs(block.getBoundingClientRect().top -
+              window.innerHeight / 2);
+          } catch (e) {}
+          queueCategoryCheck(vid, pageUrl, rectTop);
         }
       }
+      if (isBlockedKind(kind)) delete block.dataset.xvCatPending;
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
-      if (exemptShow) kind = null; // 待下未下载/已看豁免，见上面 exemptShow
+      if (exemptShow && isExemptibleKind(kind)) kind = null; // 已看/待下只豁免分类标签筛选，明确屏蔽优先
       if (kind === 'only' || isBlockedKind(kind)) {
         block.dataset.xvBlocked = kind;
         collapseAncestors(block, 'xvBlocked');
@@ -3688,6 +3719,7 @@
   var infiniteVisited = new Set(); // 已抓过的下一页地址，防循环重抓
   var infiniteGeneration = 0; // 站内跳转代次，旧页的抓取结果回来直接丢弃
   var infiniteLoadToken = 0;
+  var infinitePrefetch = null; // {url, gen, promise} 下一页预取，只抓不插
   // 下一页地址：实测首页是 a.next-page，分类/语言页是 .pagination a.dir.next，
   // 两者都在；再兜底用分页条 current 的 data-page+1 找对应链接。
   // baseUrl 必须是被抓那页的地址，拿当前页地址解析相对链接会解回原页，
@@ -3803,7 +3835,7 @@
     infiniteCheckTimer = setTimeout(function () {
       infiniteCheckTimer = null;
       checkInfiniteScroll();
-    }, 650);
+    }, 180); // 650->180：屏蔽后可见不足时别等大半秒才补页
   }
   // 恢复以前的抓取式无限滚动（v3.9.51 前）：脚本自己抓下一页
   // 把新卡片插入列表，不点网站 Show more 按钮。去重/锚点/计数
@@ -3815,16 +3847,31 @@
     // 屏蔽太多时整页只剩一两个可见、页面也不短（隐藏卡还占着
     // 列表位置算高度时更明显）：可见不足 8 个就继续补下一页，
     // 不然主页看着就一个视频。补到够了/连翻上限就停。
-    var visibleCards = 0;
-    document.querySelectorAll('.thumb-block').forEach(function (b) {
-      if (!b.hasAttribute('data-xv-blocked') &&
-          !b.hasAttribute('data-xv-ad-hidden')) visibleCards++;
-    });
-    if (!nearPageBottom() && visibleCards >= 8) return;
+    // 分类还没判完的卡不算数：它们随时可能被藏，以前算进去会让
+    // 补页停住、等判定慢慢回来才发现又没几个可见了。
+    var settledVisible = 0;
+    var allBlocks = document.querySelectorAll('.thumb-block');
+    for (var bi = 0; bi < allBlocks.length && settledVisible < 8; bi++) {
+      var bb = allBlocks[bi];
+      if (!bb.hasAttribute('data-xv-blocked') &&
+          !bb.hasAttribute('data-xv-ad-hidden') &&
+          !bb.hasAttribute('data-xv-cat-pending')) settledVisible++;
+    }
+    if (!nearPageBottom() && settledVisible >= 8) {
+      // 还没到底但离底部不远：先把下一页抓回来放着（只抓不插），
+      // 真滚到底时直接插入，不用现等网络
+      if (document.documentElement.scrollHeight -
+          (window.scrollY + window.innerHeight) < 3000) {
+        refreshInfiniteNext();
+        prefetchInfiniteNext();
+      }
+      return;
+    }
     if (!refreshInfiniteNext()) return;
     loadNextPage();
   }
   function setupInfiniteScroll() {
+    infinitePrefetch = null; // 站内跳转后旧页预取作废
     infiniteStopped = false;
     infiniteChain = 0;
     infiniteVisited = new Set([location.href.split('#')[0]]);
@@ -3833,9 +3880,14 @@
     if (!validNextUrl(infiniteNext) || infiniteVisited.has(infiniteNext)) infiniteNext = '';
     if (!infiniteListenerOn) {
       infiniteListenerOn = true;
+      var lastScrollCheck = 0;
       window.addEventListener('scroll', function () {
         if (Date.now() < suppressInfiniteUntil) return;
         infiniteChain = 0; // 用户真滚动了，连翻额度重新算
+        // 滚动事件一秒几十次、卡片上千张时每次全扫很卡，节流到 100ms
+        var nowS = Date.now();
+        if (nowS - lastScrollCheck < 100) return;
+        lastScrollCheck = nowS;
         checkInfiniteScroll();
       }, { passive: true });
     }
@@ -3923,13 +3975,23 @@
       tryNext(0);
     });
   }
+  function prefetchInfiniteNext() {
+    if (!infiniteNext || infiniteLoading || isCategoryLikePage() ||
+        !blockSettings().infiniteScroll) return;
+    if (infinitePrefetch && infinitePrefetch.url === infiniteNext &&
+        infinitePrefetch.gen === infiniteGeneration) return;
+    var url = infiniteNext, gen = infiniteGeneration;
+    var promise = fetchText(url, true);
+    promise.catch(function () {}); // 预取失败不报错，真加载时再抓
+    infinitePrefetch = { url: url, gen: gen, promise: promise };
+  }
   function loadNextPage() {
     // 以前最多加载 30 页就停：屏蔽多时（已屏蔽 1118 个约 29 页）
     // 正好撞上上限，到底只剩 Show more 不再加载。改成不设页数上限，
     // 靠连翻链上限（模块级 infiniteChain）和 visited 去重防失控。
     if (isCategoryLikePage() || infiniteLoading || !infiniteNext) return;
     if (!blockSettings().infiniteScroll) return;
-    if (infiniteChain >= 12) return; // 连翻上限，用户滚动后重置
+    if (infiniteChain >= 20) return; // 连翻上限，用户滚动后重置
     if (infiniteVisited.has(infiniteNext)) {
       infiniteStopped = true;
       infiniteNext = '';
@@ -3941,7 +4003,15 @@
     var gen = infiniteGeneration;
     var token = ++infiniteLoadToken;
     infiniteVisited.add(url);
-    fetchText(url, true).then(function (html) {
+    var pagePromise;
+    if (infinitePrefetch && infinitePrefetch.url === url &&
+        infinitePrefetch.gen === gen) {
+      pagePromise = infinitePrefetch.promise; // 预取好的直接用
+      infinitePrefetch = null;
+    } else {
+      pagePromise = fetchText(url, true);
+    }
+    pagePromise.then(function (html) {
       if (gen !== infiniteGeneration) return; // 站内已跳走，旧页结果丢弃
       var doc = new DOMParser().parseFromString(html, 'text/html');
       var following = nextPageUrl(doc, url);
@@ -3995,22 +4065,31 @@
         var visibleNew = addedBlocks.filter(function (b) {
           return !b.hasAttribute('data-xv-blocked');
         }).length;
+        var settledNew = addedBlocks.filter(function (b) {
+          return !b.hasAttribute('data-xv-blocked') &&
+            !b.hasAttribute('data-xv-cat-pending');
+        }).length;
         var pageMatch = url.match(/\/(\d+)\/?(?:\?.*)?$/);
         showToast('已加载下一页' + (pageMatch
           ? '（第 ' + (parseInt(pageMatch[1], 10) + 1) + ' 页）' : '') +
           '，新增 ' + added + ' 个' +
           (visibleNew < added ? '（屏蔽了 ' + (added - visibleNew) + ' 个）' : ''));
-        // 以前行为：新增可见太少（大多被屏蔽）自动再翻一页补，
-        // 最多连翻 12 页（屏蔽上百标签时一页可见没几个，4 页补不满一屏）；还贴着底部也继续补
-        if (infiniteNext && infiniteChain < 12 &&
-            (visibleNew < 8 || nearPageBottom())) {
+        // 新增已判定的可见太少（大多被屏蔽/分类还没判完）立刻再翻
+        // 一页补，不等 350ms；同时预取再下一页，网络和插入重叠跑。
+        // 连翻上限 20 页（屏蔽上千时一页可见没几个），用户滚动重置。
+        if (infiniteNext && (settledNew < 16 || nearPageBottom())) {
+          infiniteLoading = false; // 本页已插入，放行预取/连翻（token 防旧回调误清）
+          prefetchInfiniteNext();
+        }
+        if (infiniteNext && infiniteChain < 20 &&
+            (settledNew < 8 || nearPageBottom())) {
           setTimeout(function () {
             if (gen === infiniteGeneration) loadNextPage();
-          }, 350);
+          }, 50);
         }
       } else if (following && following !== url &&
           !infiniteVisited.has(following) &&
-          validNextUrl(following) && infiniteChain < 12) {
+          validNextUrl(following) && infiniteChain < 20) {
         // 整页都是已有的（首页排行变动、翻了上千张后重复页常见）：
         // 以前直接清掉 infiniteNext 永久停住，到底只剩 Show more。
         // 现在跳过这一页接着抓后面的，连跳也算进连翻计数防死循环。
@@ -4018,7 +4097,7 @@
         infiniteNext = following;
         setTimeout(function () {
           if (gen === infiniteGeneration) loadNextPage();
-        }, 250);
+        }, 50);
       } else {
         // 真没下一页了才停
         infiniteStopped = true;
