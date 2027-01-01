@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.30
+// @version      3.9.32
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -829,6 +829,7 @@
     safe(applyAds, 'ads');
     safe(applyPromoBar, 'promoBar');
     safe(applyMenuLinks, 'menuLinks');
+    safe(refreshTagsPageBlockButtons, 'tagsBlockBtns');
     var redPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
@@ -3220,6 +3221,198 @@
     });
   }
 
+
+  /* ---- 所有标签页翻译 ---- */
+  // /tags 共 2000+ 标签：词典命中的立刻显示中文，其余只翻滑到可见区
+  // 附近的（IntersectionObserver 预取 600px），走已有翻译队列限 3 并发
+  // + 本地缓存，不一次性全翻卡住页面。跟随「标题翻译」开关。
+  var TAG_ZH_EXTRA = {
+    '18-year-old':'18岁','18yearsold':'18岁','18yo':'18岁','2-on-1':'二对一',
+    '3-on-1':'三对一','3d-animation':'3D动漫','3d-hentai':'3D动漫','3some':'三人',
+    '4some':'四人','pov':'第一视角','abs':'腹肌','adult':'成人','adult-toys':'成人玩具',
+    'africa':'非洲','african':'非洲','ai-generated':'AI生成','all-natural':'纯天然',
+    'alternative':'另类','amateur':'业余','amateur-blowjob':'业余口交',
+    'amateur-couple':'业余情侣','amateur-milf':'业余辣妈','anal':'肛交','anime':'动漫',
+    'asian':'亚洲','ass':'美臀','bbw':'肥胖','bdsm':'BDSM','big-ass':'巨臀',
+    'big-tits':'巨乳','blonde':'金发','blowjob':'口交','bondage':'捆绑','brunette':'褐发',
+    'cam':'摄像头','chinese':'中国','cosplay':'Cosplay','creampie':'中出','cuckold':'出轨背叛',
+    'cumshot':'射颜','ebony':'黑人','femdom':'调教','fisting':'拳交','furry':'Furry',
+    'gangbang':'群交','glasses':'眼镜','hairy':'多毛','hentai':'动漫','housewife':'人妻',
+    'indian':'印度','interracial':'异族','japanese':'日本','korean':'韩国','latina':'拉丁裔',
+    'lesbian':'女同','lingerie':'性感内衣','maid':'女仆','massage':'按摩','masturbation':'自慰',
+    'mature':'成熟','milf':'辣妈','mmd':'MMD','nurse':'护士','office':'办公室','oiled':'涂油',
+    'orgasm':'高潮','orgy':'群P','outdoor':'户外','pmv':'PMV','pregnant':'孕妇','redhead':'红发',
+    'roblox':'Roblox','solo':'单人','squirting':'喷出','stockings':'丝袜','tattoo':'纹身',
+    'teacher':'教师','teen':'少女','threesome':'三人','uniform':'制服','voyeur':'偷拍',
+    'wife':'人妻','hotwife':'淫妻','arab':'阿拉伯','transsexual':'变性','gay':'男同',
+    'uncensored':'无码','censored':'有码','mosaic':'马赛克','madou':'麻豆'
+  };
+  function tagZhDict() {
+    var dict = {};
+    SITE_CATEGORIES.concat(EXTRA_CATEGORIES).forEach(function (pair) {
+      dict[pair[0].replace(/_/g, '-')] = pair[1];
+      dict[pair[0]] = pair[1];
+    });
+    Object.keys(TAG_ZH_EXTRA).forEach(function (k) { dict[k] = TAG_ZH_EXTRA[k]; });
+    return dict;
+  }
+  /* ---- 所有标签页一键屏蔽 ---- */
+  // /tags 每个标签旁加「屏蔽」小按钮：点一下加入屏蔽（预设分类进
+  // categories，其余标签进 customCategories，和屏蔽设置面板同一份
+  // 数据），标签变灰划线、按钮变红「已屏蔽」，再点一下取消。
+  // 判定走视频页 categories+keywords 字段，所以标签也能判。
+  function tagSlugOfLink(a) {
+    var url;
+    try { url = new URL(a.getAttribute('href'), location.href); }
+    catch (e) { return ''; }
+    var m = url.pathname.match(/^\/tags\/([^/]+)\/?$/i);
+    if (!m) return '';
+    try { return normCategory(decodeURIComponent(m[1])); }
+    catch (e) { return normCategory(m[1]); }
+  }
+  function isPresetCategory(slug) {
+    return SITE_CATEGORIES.concat(EXTRA_CATEGORIES).some(function (item) {
+      return item[0] === slug;
+    });
+  }
+  function tagIsBlocked(slug, settings) {
+    return blockedCategorySet(settings).has(slug);
+  }
+  function paintTagBlockBtn(btn, blocked) {
+    btn.textContent = blocked ? '已屏蔽' : '屏蔽';
+    btn.setAttribute('aria-pressed', blocked ? 'true' : 'false');
+    btn.style.background = blocked ? '#e62117' : 'rgba(255,255,255,.14)';
+    btn.style.fontWeight = blocked ? '700' : '400';
+    var a = btn.previousElementSibling;
+    if (a && a.tagName === 'A') {
+      a.style.opacity = blocked ? '.45' : '';
+      a.style.textDecoration = blocked ? 'line-through' : '';
+    }
+  }
+  function refreshTagsPageBlockButtons() {
+    if (!/^\/tags\/?$/.test(location.pathname)) return;
+    var settings = blockSettings();
+    document.querySelectorAll('.xv-tag-block-btn').forEach(function (btn) {
+      paintTagBlockBtn(btn, tagIsBlocked(btn.dataset.xvTagSlug, settings));
+    });
+  }
+  function toggleTagBlock(slug, name) {
+    var s = blockSettings();
+    var blocked = tagIsBlocked(slug, s);
+    if (blocked) {
+      var drop = [slug].concat(CATEGORY_ALIASES[slug] || []);
+      s.categories = (s.categories || []).filter(function (c) {
+        return drop.indexOf(normCategory(c)) === -1;
+      });
+      s.customCategories = (s.customCategories || []).filter(function (c) {
+        return drop.indexOf(normCategory(c)) === -1;
+      });
+    } else if (isPresetCategory(slug)) {
+      if ((s.categories || []).indexOf(slug) === -1) s.categories.push(slug);
+      s.categoryBlock = true;
+    } else {
+      if ((s.customCategories || []).indexOf(slug) === -1) {
+        s.customCategories.push(slug);
+      }
+      s.categoryBlock = true;
+    }
+    var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+    Object.keys(syncMap).forEach(function (k) {
+      s[syncMap[k]] = (s.categories || []).indexOf(k) !== -1 ||
+        (s.customCategories || []).indexOf(k) !== -1;
+    });
+    if (!saveBlockSettings(s)) {
+      showToast('保存失败：浏览器存储满了，清掉一些缓存再试');
+      return;
+    }
+    applyBlocking();
+    refreshTagsPageBlockButtons();
+    showToast(blocked
+      ? '已取消屏蔽标签「' + name + '」'
+      : '已屏蔽标签「' + name + '」，再点「已屏蔽」可取消');
+  }
+  function setupTagsPageBlockButtons() {
+    if (!/^\/tags\/?$/.test(location.pathname)) return;
+    var settings = blockSettings();
+    document.querySelectorAll('a[href*="/tags/"]').forEach(function (a) {
+      if (a.dataset.xvTagBlockBound) return;
+      if (a.closest && a.closest('#xv-dl-wrap')) return;
+      if (isMenuLink(a)) return;
+      var slug = tagSlugOfLink(a);
+      if (!slug || !a.parentElement) return;
+      a.dataset.xvTagBlockBound = '1';
+      var node = a.firstChild;
+      while (node && node.nodeType !== 3) node = node.nextSibling;
+      var name = ((node && node.textContent) || slug).trim() || slug;
+      var btn = el('button', 'border:0;border-radius:999px;padding:2px 9px;' +
+        'margin-left:6px;color:#fff;font-size:12px;line-height:1.6;cursor:pointer;' +
+        'vertical-align:middle;-webkit-tap-highlight-color:transparent', '屏蔽');
+      btn.className = 'xv-tag-block-btn';
+      btn.dataset.xvTagSlug = slug;
+      btn.title = '一键屏蔽这个标签';
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleTagBlock(slug, name);
+      });
+      a.parentElement.insertBefore(btn, a.nextSibling);
+      paintTagBlockBtn(btn, tagIsBlocked(slug, settings));
+    });
+  }
+  function translateTagsPage() {
+    if (!/^\/tags(\/|$)/.test(location.pathname)) return;
+    if (!blockSettings().translate) return;
+    var dict = tagZhDict();
+    var links = Array.prototype.slice.call(
+      document.querySelectorAll('a[href*="/tags/"]'));
+    function showZh(a, zh) {
+      if (!zh || a.querySelector('.xv-tag-zh')) return;
+      var span = el('span', 'color:#9ecbff;font-size:13px;margin-left:6px;' +
+        'font-weight:400', '（' + zh + '）');
+      span.className = 'xv-tag-zh';
+      a.appendChild(span);
+    }
+    function tagNameOf(a) {
+      // 链接文字可能带数量徽标，只取第一个文本节点
+      var node = a.firstChild;
+      while (node && node.nodeType !== 3) node = node.nextSibling;
+      return ((node && node.textContent) || a.textContent || '').trim();
+    }
+    function translateOne(a) {
+      if (a.dataset.xvTagTranslated) return;
+      a.dataset.xvTagTranslated = '1';
+      var tag = tagNameOf(a);
+      if (!tag || !/[a-zA-Z]/.test(tag)) return;
+      var key = tag.toLowerCase();
+      if (dict[key]) { showZh(a, dict[key]); return; }
+      var cached = loadTranslateCache()['tag:' + key];
+      if (cached) { showZh(a, cached); return; }
+      translateQueue.push({
+        title: tag.replace(/[-_]+/g, ' '),
+        apply: function (translated) {
+          if (!translated) return;
+          loadTranslateCache()['tag:' + key] = translated;
+          saveTranslateCache();
+          showZh(a, translated);
+        }
+      });
+      pumpTranslateQueue();
+    }
+    if (typeof IntersectionObserver === 'function') {
+      var observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            observer.unobserve(entry.target);
+            translateOne(entry.target);
+          }
+        });
+      }, { rootMargin: '600px 0px' });
+      links.forEach(function (a) { observer.observe(a); });
+    } else {
+      links.slice(0, 80).forEach(translateOne);
+    }
+  }
+
   /* ---- 批量屏蔽作者 ---- */
   var batchMode = false;
   var batchSelected = new Map();
@@ -4746,6 +4939,8 @@
   safe(setupInfiniteScroll, 'infiniteScroll');
   safe(setupTagBlocking, 'tagBlocking');
   safe(translateVideoPage, 'translatePage');
+  safe(translateTagsPage, 'translateTags');
+  safe(setupTagsPageBlockButtons, 'tagsBlockBtns');
   setTimeout(function () { safe(checkFavoriteUpdates, 'favUpdates'); }, 4000);
   // 兜底复查：按钮被冲掉补回来；站内跳转（不刷新换页面）时重判
   // 页面类型并重建按钮；封面控件缺了就补处理一遍。
@@ -4763,6 +4958,8 @@
     safe(buildUI, 'buildUI');
     safe(setupInfiniteScroll, 'infiniteScroll');
     safe(setupTagBlocking, 'tagBlocking');
+    safe(translateTagsPage, 'translateTags');
+    safe(setupTagsPageBlockButtons, 'tagsBlockBtns');
     safe(setupPlayer, 'setupPlayer');
     scheduleApplyBlocking();
   }
