@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.25
+// @version      3.9.27
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -537,13 +537,6 @@
       return step();
     });
   }
-  // 正在看某个分类页时不屏蔽这个分类（自己点进来的）
-  function currentCategorySlug() {
-    var m = location.pathname.match(/^\/c\/([^/]+)/);
-    if (!m) return null;
-    return normCategory(decodeURIComponent(m[1]).replace(/-\d+$/, ''));
-  }
-
   function isBlockedKind(kind) {
     if (!kind) return false;
     var s = blockSettings();
@@ -571,7 +564,7 @@
     if (document.getElementById('xvdl-hide-css')) return;
     var style = document.createElement('style');
     style.id = 'xvdl-hide-css';
-    style.textContent = '[data-xv-blocked],[data-xv-ad-hidden],[data-xv-promo-hidden]{display:none !important;' +
+    style.textContent = '[data-xv-blocked],[data-xv-ad-hidden],[data-xv-promo-hidden],[data-xv-red-promo-hidden]{display:none !important;' +
       'height:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important}' +
       '';
     (document.head || document.documentElement).appendChild(style);
@@ -691,15 +684,9 @@
     var downloaded = loadGlobalDone();
     var unblocked = unblockedIds();
     var blockedCats = settings.categoryBlock ? blockedCategorySet(settings) : new Set();
-    var curCat = currentCategorySlug();
-    if (curCat) blockedCats.delete(curCat);
-    // 自己点进取向分区（/trans、/gay）时不屏蔽该分区，和分类页一个规矩
-    [['trans', 'transsexual'], ['gay', 'gay']].forEach(function (pair) {
-      if (new RegExp('^/' + pair[0] + '(/|$)').test(location.pathname)) {
-        blockedCats.delete(pair[1]);
-        (CATEGORY_ALIASES[pair[1]] || []).forEach(function (a) { blockedCats.delete(a); });
-      }
-    });
+    // 用户决定（2027-01-02）：选了的分类全屏蔽，自己点进该分类页/
+    // 变性/男同分区页也屏蔽，不再豁免；只有作者主页豁免保留
+    // （下面 if (author) kind = null 统一放行）。
     lastBlockedList = [];
     document.querySelectorAll('.xv-masonry').forEach(function (n) {
       n.classList.remove('xv-masonry');
@@ -745,10 +732,8 @@
       // 后插的，静态 HTML 里没有 .is-premium；名单在页面数据
       // xv.conf.data.premium_vids（eid 数组），卡片 data-eid/链接 id 对得上。
       // 票标 .icf-ticket-red/.is-membership-mark/.is-premium 作第二重判断。
-      // 作者主页不屏蔽（后面 author 统一放行）；自己点进 RED 列表/RED 标签页不屏蔽
-      else if (settings.blockRed && isRedCard(block, videoUrl) &&
-               !/^\/(lang\/red|red)(\/|$)/.test(location.pathname) &&
-               !/[?&]premium=1(&|$)/.test(location.search)) kind = 'red';
+      // 作者主页不屏蔽（后面 author 统一放行）；RED 页自己点进去也屏蔽
+      else if (settings.blockRed && isRedCard(block, videoUrl)) kind = 'red';
       else if (!isBlockedKind(kind) && settings.onlyFav &&
                !isFavoriteAuthor(authorSlug, authorName)) kind = 'notfav';
       else if (!isBlockedKind(kind) && !durationMatches(blockDurationMinutes(block))) kind = 'duration';
@@ -777,8 +762,6 @@
           queueCategoryCheck(vid, pageUrl);
         }
       }
-      if (kind === 'category' && /^\/(trans|gay)(\/|$)/.test(location.pathname) &&
-          classifyVideo(text) === 'category') kind = null;
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
       if (kind === 'only' || isBlockedKind(kind)) {
@@ -800,8 +783,9 @@
     safe(sortThumbBlocks, 'sort');
     safe(applyAds, 'ads');
     safe(applyPromoBar, 'promoBar');
+    var redPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     if (blockBtn) {
-      var totalHidden = hiddenOnPage + hiddenAdsOnPage;
+      var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
       blockBtn.textContent = totalHidden > 0
         ? '屏蔽设置（已屏蔽 ' + totalHidden + '）'
         : '屏蔽设置';
@@ -1490,6 +1474,34 @@
   var PLAYER_SELECTOR = '#html5video, .html5video, #player, .video-player, .xv-player';
   function inPlayer(elm) {
     return !!(elm.closest && elm.closest(PLAYER_SELECTOR));
+  }
+
+  // 分类/搜索页的 RED 红框推广块（2027-01-02 实测站点 JS）：
+  // 网站脚本把 premium_vids 做成卡片，塞进 .premium-results-line
+  // 容器（标题 .premium-results-line-title「在XVIDEOS RED上找到…」
+  // + 卡片 + .premium-results-line-see-more「查看RED高级内容」），
+  // 插在普通卡片中间，窗口尺寸变了还会重新插入克隆。
+  // 只藏卡片的话标题和红框还留着，所以屏蔽 RED 时整块藏掉；
+  // 作者主页不藏，RED 页自己点进去也藏，关开关恢复。
+  function applyRedPromo() {
+    var on = blockSettings().blockRed && !author;
+    var hidden = 0;
+    var lines = document.querySelectorAll('.premium-results-line');
+    if (lines.length) {
+      lines.forEach(function (line) {
+        if (on) { line.dataset.xvRedPromoHidden = '1'; hidden++; }
+        else delete line.dataset.xvRedPromoHidden;
+      });
+    } else {
+      // 容器类名若被网站改掉，至少把标题和「查看高级内容」藏掉
+      document.querySelectorAll(
+        '.premium-results-line-title, .premium-results-line-see-more')
+        .forEach(function (elm) {
+          if (on) { elm.dataset.xvRedPromoHidden = '1'; hidden++; }
+          else delete elm.dataset.xvRedPromoHidden;
+        });
+    }
+    return hidden;
   }
 
   // 顶部推广栏（RED 加入/直播/约会/女友那一排）：实测容器
@@ -2776,15 +2788,21 @@
     }
     return infiniteNext;
   }
+  // 用户决定（2027-01-02）：分类/语言/分区页不用无限滚动，
+  // 用网站原分页；主页/搜索保留无限滚动。
+  function isCategoryLikePage() {
+    return /^\/(c|lang|trans|gay|red|premium)(\/|$)/.test(location.pathname);
+  }
   function checkInfiniteScroll() {
-    if (isVideoPage || !blockSettings().infiniteScroll) return;
+    if (isVideoPage || isCategoryLikePage() ||
+        !blockSettings().infiniteScroll) return;
     if (!refreshInfiniteNext()) return;
     var nearBottom = window.innerHeight + window.scrollY >=
       document.documentElement.scrollHeight - 1200;
     if (nearBottom) loadNextPage();
   }
   function setupInfiniteScroll() {
-    if (isVideoPage) { infiniteNext = ''; return; }
+    if (isVideoPage || isCategoryLikePage()) { infiniteNext = ''; return; }
     infiniteNext = nextPageUrl(document, location.href);
     if (!validNextUrl(infiniteNext)) infiniteNext = '';
     if (!infiniteListenerOn) {
@@ -2876,7 +2894,8 @@
     });
   }
   function loadNextPage() {
-    if (infiniteLoading || !infiniteNext || infinitePages >= 30) return;
+    if (isCategoryLikePage() || infiniteLoading || !infiniteNext ||
+        infinitePages >= 30) return;
     infiniteLoading = true;
     var url = infiniteNext;
     fetchText(url, true).then(function (html) {
