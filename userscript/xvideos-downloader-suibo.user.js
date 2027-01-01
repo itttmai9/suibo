@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.67
-// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
+// @version      3.9.72
+// @description  批量/单个下载转随播；分类/作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
 // @run-at       document-idle
 // @grant        GM_download
 // @grant        GM_xmlhttpRequest
+// @grant        GM_notification
 // @grant        unsafeWindow
 // @connect      *
 // @updateURL    https://raw.githubusercontent.com/itttmai9/suibo/main/userscript/xvideos-downloader-suibo.user.js
@@ -203,6 +204,31 @@
     });
     return out;
   }
+  // 下载前大小预估：按时长 × 清晰度码率估，给区间不给假精确数。
+  // 码率经验值（MB/分钟）：最高约 25、720p 约 15、低清约 8，
+  // 实际随视频内容浮动，区间取 ±30%。
+  function qualityPerMinuteMb(q) {
+    return q === '720' ? 15 : (q === 'low' ? 8 : 25);
+  }
+  function qualityLabel(q) {
+    return q === '720' ? '720p' : (q === 'low' ? '低清' : '最高');
+  }
+  function formatMb(mb) {
+    if (!(mb > 0)) return '0 MB';
+    return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB'
+      : Math.max(1, Math.round(mb)) + ' MB';
+  }
+  // minutes 分钟在 q 清晰度下的预估文案，如「约 175–325 MB」
+  function estimateSizeText(minutes, q) {
+    if (!(minutes > 0)) return '';
+    var mid = minutes * qualityPerMinuteMb(q);
+    var lo = mid * 0.7;
+    var hi = mid * 1.3;
+    if (hi >= 1024) {
+      return '约 ' + (lo / 1024).toFixed(1) + '–' + (hi / 1024).toFixed(1) + ' GB';
+    }
+    return '约 ' + Math.max(1, Math.round(lo)) + '–' + Math.round(hi) + ' MB';
+  }
   function qualityRow(onChange, compact) {
     var cur = qualityChoice();
     var row = el('div', 'display:flex;align-items:center;gap:6px;margin-bottom:' +
@@ -239,6 +265,15 @@
     'color:#fff;font-size:14px;cursor:pointer;text-align:center;-webkit-tap-highlight-color:transparent';
   var BTN_RED = BTN + ';background:#2b7fff;font-weight:700';
 
+  function authorMainBtnText() {
+    try {
+      var partial = author ? loadScanPartial(authorSort()) : null;
+      if (partial) {
+        return '⬇ 继续上次扫描（已扫 ' + partial.videos.length + ' 个）';
+      }
+    } catch (e) {}
+    return '⬇ 下载作者全部视频';
+  }
   function buildUI() {
     if (!document.body) { setTimeout(buildUI, 300); return; }
     var oldWrap = document.getElementById('xv-dl-wrap');
@@ -271,7 +306,7 @@
       mainBtn = el('button', 'border:0;border-radius:999px;padding:10px 16px;background:rgba(43,127,255,.94);color:#fff;' +
         'font-size:14px;font-weight:700;cursor:pointer;box-shadow:0 6px 22px rgba(0,0,0,.45);' +
         '-webkit-tap-highlight-color:transparent',
-        isVideoPage ? '⬇ 下载这个视频' : '⬇ 下载作者全部视频');
+        isVideoPage ? '⬇ 下载这个视频' : authorMainBtnText());
       mainBtn.addEventListener('click', onMainClick);
       wrap.appendChild(mainBtn);
     }
@@ -381,20 +416,20 @@
       if (Array.isArray(saved.customCategories)) s.customCategories = saved.customCategories;
       // AI/肥胖/黑人与分类屏蔽是同一件事，只保留分类里的一个开关：
       // 旧版单独开关开着的，自动并进分类选择；之后标题判断跟分类选择同步。
-      s.categories = Array.from(new Set((s.categories || []).map(normCategory).filter(Boolean)));
-      s.customCategories = Array.from(new Set((s.customCategories || []).map(normCategory).filter(Boolean)));
       var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
       if (!saved.categorySyncV2) {
         Object.keys(syncMap).forEach(function (slug) {
-          if (s[syncMap[slug]] && s.categories.indexOf(slug) === -1) s.categories.push(slug);
+          if (s[syncMap[slug]] && (s.categories || []).indexOf(slug) === -1) {
+            s.categories = (s.categories || []).concat([slug]);
+          }
         });
         s.categorySyncV2 = true;
+      }
+      // 标签屏蔽已删除：旧名单里是真分类名的并入分类，纯标签直接清掉
+      var catsChanged = sanitizeCategorySettings(s);
+      if (catsChanged || !saved.categorySyncV2) {
         try { localStorage.setItem('xvdl_block', JSON.stringify(s)); } catch (e2) {}
       }
-      var selectedCats = s.categories.concat(s.customCategories);
-      Object.keys(syncMap).forEach(function (slug) {
-        s[syncMap[slug]] = selectedCats.indexOf(slug) !== -1;
-      });
     } catch (e) {}
     blockSettingsCache = s;
     try { blockSettingsRaw = localStorage.getItem('xvdl_block'); } catch (e) { blockSettingsRaw = rawNow; }
@@ -503,8 +538,7 @@
       if (/[^a-z]afro[^a-z]/.test(t)) return 'ebony';
     }
     if (bs.categoryBlock) {
-      var selCats = (bs.categories || []).concat(bs.customCategories || [])
-        .map(normCategory);
+      var selCats = (bs.categories || []).map(normCategory);
       // 取向分区不在 /c/ 分类里，标题里写了的先按词判，分类查询再补
       var partitionWords = {
         transsexual: ['shemale', 'transsexual', 'transgender', 'tranny',
@@ -528,7 +562,7 @@
   // 网站分类（链接 /c/名字-编号，视频页内嵌 categories 字段用小写下划线名；
   // 2027-01-02 与首页菜单逐个核对：38 个 /c/ 分类与脚本一一对应，
   // 「变性」/trans、「男同」/gay 是取向分区不在 /c/ 里，之前漏了所以屏蔽不了；
-  // 语言 /lang/*、标签 /tags/* 不是内容分类，靠自定义分类/自定义词覆盖）
+  // 语言 /lang/*、标签 /tags/* 不是内容分类，不参与屏蔽判定）
   var SITE_CATEGORIES = [
     ['arab','阿拉伯'],['transsexual','变性'],['gay','男同'],['mature','成熟'],['cuckold','出轨背叛'],['femdom','调教'],
     ['anal','肛交'],['brunette','褐发'],['black_woman','黑人'],['redhead','红发'],
@@ -541,29 +575,10 @@
     ['interracial','异族'],['indian','印度'],['creampie','中出'],
     ['solo_and_masturbation','自慰'],['ai','AI'],['asmr','ASMR']
   ];
-  // 菜单里多出来的其实是标签入口（用户截图：2d/按摩/动漫/高潮/麻豆/
-  // 日本/中国/Cosplay/Furry/Mmd/Pmv/Roblox 等），网站 /tags 共 2000+
-  // 个标签，常用预设补下面这些，其余靠自定义分类。slug 与 /tags 列表
-  // 和视频页 keywords 字段逐个核对（2027-01-02）。
-  var EXTRA_CATEGORIES = [
-    ['2d','2D'],['3d','3D'],['massage','按摩'],['anime','动漫'],
-    ['orgasm','高潮'],['madou','麻豆'],['japanese','日本'],['chinese','中国'],
-    ['korean','韩国'],['cosplay','Cosplay'],['furry','Furry'],['mmd','MMD'],
-    ['pmv','PMV'],['roblox','Roblox'],['housewife','人妻'],['nurse','护士'],
-    ['teacher','教师'],['maid','女仆'],['bondage','捆绑'],['bdsm','BDSM'],
-    ['voyeur','偷拍'],['outdoor','户外'],['bikini','比基尼'],['pregnant','孕妇'],
-    ['threesome','三人'],['orgy','群P'],['hotwife','淫妻'],['office','办公室'],
-    ['uniform','制服'],['tattoo','纹身'],['glasses','眼镜'],['hairy','多毛']
-  ];
   // 变性分区在视频页 categories 字段/标题里可能写作 shemale 等别名，统一归一
   var CATEGORY_ALIASES = {
     transsexual: ['shemale', 'transgender', 'trans', 'tranny', 'ladyboy', 'futanari'],
-    gay: ['homosexual', 'gay_porn'],
-    anime: ['hentai', 'cartoon', 'toons', 'animated'],
-    '3d': ['3d_hentai', '3d_animation'],
-    chinese: ['china'],
-    orgasm: ['orgasms', 'female_orgasm'],
-    housewife: ['hot_wife']
+    gay: ['homosexual', 'gay_porn']
   };
   function normCategory(x) {
     var n = String(x || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -574,15 +589,38 @@
     }
     return n;
   }
-  function blockedCategorySet(settings) {
-    var set = new Set();
+  function siteCategorySlugSet() {
+    return new Set((SITE_CATEGORIES || []).map(function (item) { return item[0]; }));
+  }
+  // 只留网站真分类：旧版自定义/标签名单里与分类同名的并入，
+  // 纯标签（按摩、cosplay 等）不再屏蔽。返回是否改动过。
+  function sanitizeCategorySettings(settings) {
+    var site = siteCategorySlugSet();
+    var before = JSON.stringify([settings.categories || [],
+      settings.customCategories || []]);
+    var merged = [];
     (settings.categories || []).concat(settings.customCategories || [])
       .forEach(function (c) {
         var n = normCategory(c);
-        if (!n) return;
-        set.add(n);
-        (CATEGORY_ALIASES[n] || []).forEach(function (a) { set.add(a); });
+        if (site.has(n) && merged.indexOf(n) === -1) merged.push(n);
       });
+    settings.categories = merged;
+    settings.customCategories = [];
+    settings.ai = merged.indexOf('ai') !== -1;
+    settings.fat = merged.indexOf('bbw') !== -1;
+    settings.ebony = merged.indexOf('black_woman') !== -1;
+    return before !== JSON.stringify([settings.categories,
+      settings.customCategories]);
+  }
+  function blockedCategorySet(settings) {
+    var set = new Set();
+    var site = siteCategorySlugSet();
+    (settings.categories || []).forEach(function (c) {
+      var n = normCategory(c);
+      if (!site.has(n)) return;
+      set.add(n);
+      (CATEGORY_ALIASES[n] || []).forEach(function (a) { set.add(a); });
+    });
     return set;
   }
   // 首页卡片本身不带分类（实测只有 id/eid/作者/标题），分类在视频页
@@ -591,7 +629,8 @@
   var catCache = null;
   function loadCatCache() {
     if (catCache) return catCache;
-    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats4') || '{}'); }
+    try { localStorage.removeItem('xvdl_video_cats4'); } catch (e0) {}
+    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats5') || '{}'); }
     catch (e) { catCache = {}; }
     if (!catCache || typeof catCache !== 'object' || Array.isArray(catCache)) catCache = {};
     return catCache;
@@ -607,12 +646,12 @@
     if (keys.length > 2000) {
       keys.slice(0, keys.length - 2000).forEach(function (k) { delete catCache[k]; });
     }
-    try { localStorage.setItem('xvdl_video_cats4', JSON.stringify(catCache)); }
+    try { localStorage.setItem('xvdl_video_cats5', JSON.stringify(catCache)); }
     catch (e) {
       // 存满了清掉一半再试，实在不行只用内存缓存
       var ks = Object.keys(catCache);
       ks.slice(0, Math.floor(ks.length / 2)).forEach(function (k) { delete catCache[k]; });
-      try { localStorage.setItem('xvdl_video_cats4', JSON.stringify(catCache)); } catch (e2) {}
+      try { localStorage.setItem('xvdl_video_cats5', JSON.stringify(catCache)); } catch (e2) {}
     }
   }
   function parseCategoriesFromHtml(html, complete) {
@@ -620,34 +659,11 @@
     var m = text.match(/"categories"\s*:\s*"([^"]*)"/) ||
       text.match(/wpn_categories\s*=\s*"([^"]*)"/);
     if (!m) return null;
-    // 真标签不在 categories/keywords 里（keywords 只是标题拆词），在
-    // 页面后面 video-tags-list 的 /tags/xxx 链接里（实测 categories
-    // 在约 23KB、标签列表在约 42KB）。流式读取必须等标签列表读完
-    // 才能返回，否则屏蔽的标签永远判不中、还把不完整结果缓存住。
-    var tagSeg = '';
-    var ti = text.indexOf('video-tags-list');
-    if (ti !== -1) {
-      var end = text.indexOf('</ul>', ti);
-      if (end === -1 && !complete) return null; // 标签列表还没读完
-      tagSeg = text.slice(ti, end === -1 ? undefined : end);
-    } else if (!complete) {
-      return null; // 还没读到标签列表，继续读
-    }
-    var out = m[1].split(',').map(normCategory).filter(Boolean);
-    // keywords 只是标题拆词、不是真标签：以前也并进来判定，
-    // 屏蔽了上百个标签时标题里带任一词就被藏，主页几乎全没了。
-    // 只认 categories 字段 + video-tags-list 真标签。
-    // 真标签链接可能是绝对地址、带尾斜杠/查询/单引号，都要认
-    var tagRe = /href\s*=\s*(?:"|')?(?:https?:\/\/[^/"'\s]+)?\/tags\/([^"'/?#\s]+)(?:[/?#][^"'\s]*)?(?:"|')?/g, tm;
-    while ((tm = tagRe.exec(tagSeg))) {
-      var slug = '';
-      try { slug = normCategory(decodeURIComponent(tm[1])); }
-      catch (e) { slug = normCategory(tm[1]); }
-      if (slug && out.indexOf(slug) === -1) out.push(slug);
-    }
-    return out;
+    // 只认 categories 真分类：keywords 是标题拆词、video-tags-list
+    // 是标签，都不参与屏蔽判定（标签沾边就藏会误伤大量正常视频）。
+    return Array.from(new Set(m[1].split(',').map(normCategory).filter(Boolean)));
   }
-  // 有码识别：标题/分类/标签里写了有码、马赛克、censored（uncensored
+  // 有码识别：标题/分类里写了有码、马赛克、censored（uncensored
   // 是无码，不能误伤）。没写明的查不出来，只能靠这些标志。
   function isCensoredText(text) {
     var t = ' ' + String(text || '').toLowerCase().replace(/[_-]+/g, ' ') + ' ';
@@ -663,7 +679,7 @@
   var catFailUntil = new Map(); // 查失败的负缓存退避，别每次重判都重新排队打网站
   function catCheckWanted() {
     var bs = blockSettings();
-    return !!(bs.categoryBlock && (bs.categories.length || bs.customCategories.length)) ||
+    return !!(bs.categoryBlock && bs.categories.length) ||
       bs.blockCensored;
   }
   function queueCategoryCheck(id, pageUrl, prio) {
@@ -751,8 +767,8 @@
           if (buf.length > 262144) {
             clearTimer();
             try { reader.cancel(); } catch (e) {}
-            // 截断时标签列表可能还没读完：不完整结果返回 null 不缓存，
-            // 宁可退避后重查，也不能把缺标签的结果永久缓存住
+            // 读了 256KB 还没找到 categories：返回 null 不缓存，
+            // 宁可退避后重查，也不能把不完整结果永久缓存住
             return parseCategoriesFromHtml(buf, false);
           }
           return step();
@@ -776,7 +792,7 @@
     return true; // 自定义词一直生效
   }
 
-  // 已看/待下只能豁免分类、标签和筛选类 kind；作者屏蔽、RED、
+  // 已看/待下只能豁免分类和筛选类 kind；作者屏蔽、RED、
   // 自定义词、隐藏已下载、重复是明确屏蔽，优先级更高，不豁免
   function isExemptibleKind(kind) {
     switch (kind) {
@@ -961,25 +977,33 @@
     var catCacheNow = loadCatCache();
     // 作者身份：有 slug 只认 slug，显示名会重名/改名，不能拿名字误伤同名作者；
     // 没 slug 的旧记录才退回认名字
-    var authorKeysOf = function (list) {
+    var authorKeysOf = function (list, loose) {
       var keys = new Set();
       (Array.isArray(list) ? list : []).forEach(function (a) {
         if (typeof a === 'string') a = { slug: a, name: a };
         if (!a || typeof a !== 'object') return;
-        if (a.slug) keys.add('s:' + normAuthor(a.slug));
+        if (loose) {
+          // 待下：slug 和名字都进键、写法归一，任一对上就算
+          if (a.slug) keys.add(normAuthorLoose(a.slug));
+          if (a.name) keys.add(normAuthorLoose(a.name));
+        } else if (a.slug) keys.add('s:' + normAuthor(a.slug));
         else if (a.name) keys.add('n:' + normAuthor(a.name));
       });
       return keys;
     };
-    var authorKeyHit = function (keys, slug, name) {
+    var authorKeyHit = function (keys, slug, name, loose) {
       if (!keys) return false;
+      if (loose) {
+        return !!((slug && keys.has(normAuthorLoose(slug))) ||
+          (name && keys.has(normAuthorLoose(name))));
+      }
       if (slug && keys.has('s:' + normAuthor(slug))) return true;
       // n: 键只来自没 slug 的旧记录；有 slug 的条目不会进 n:，
       // 所以同名不同 slug 的作者不会被名字误伤
       return !!(name && keys.has('n:' + normAuthor(name)));
     };
     var blockedAuthorKeys = authorKeysOf(blockedAuthors());
-    var pendingAuthorKeys = authorKeysOf(pendingAuthors());
+    var pendingAuthorKeys = authorKeysOf(pendingAuthors(), true);
     var favAuthorKeys = settings.onlyFav ? authorKeysOf(favoriteAuthors()) : null;
     // 用户决定（2027-01-02）：选了的分类全屏蔽，自己点进该分类页/
     // 变性/男同分区页也屏蔽，不再豁免；只有作者主页豁免保留
@@ -998,13 +1022,19 @@
       // 以前每次全页重扫每张卡都读好几遍）。网站原地换链接会失效重读。
       var cachedCard = cardTextCache.get(block);
       var text, authorSlug, authorName, videoTitle, classifyText;
-      if (cachedCard && cachedCard.href === videoUrl) {
+      var authorLinkNow = findAuthorLink(block);
+      var authorHrefNow = authorLinkNow
+        ? (authorLinkNow.getAttribute('href') || '') : '';
+      // 缓存时作者链接还没出来/后来换了作者：不能拿旧的空作者判，
+      // 不然待下认不出来，视频被分类屏蔽藏掉
+      if (cachedCard && cachedCard.href === videoUrl &&
+          cachedCard.authorHref === authorHrefNow) {
         text = cachedCard.text; authorSlug = cachedCard.authorSlug;
         authorName = cachedCard.authorName; videoTitle = cachedCard.videoTitle;
         classifyText = cachedCard.classifyText || text;
       } else {
         var img = block.querySelector('img');
-        var authorLink = findAuthorLink(block);
+        var authorLink = authorLinkNow;
         text = [
           link.getAttribute('title') || '',
           link.textContent || '',
@@ -1021,7 +1051,7 @@
         classifyText = [videoTitle, videoUrl, authorName].join(' ');
         cardTextCache.set(block, { href: videoUrl, text: text,
           authorSlug: authorSlug, authorName: authorName, videoTitle: videoTitle,
-          classifyText: classifyText });
+          authorHref: authorHrefNow, classifyText: classifyText });
       }
       // 作者页卡片常没有作者链接：拿当前页作者兜底，
       // 待下/收藏/屏蔽入口在作者页才齐全
@@ -1044,8 +1074,9 @@
       var isDoneNow = downloaded.has(vidNow);
       // 待下：作者被标待下且这条还没下过才露；已下载标优先，
       // 下过的不再显示待下（关了已下载开关也一样）
-      var isPendingNow = !isDoneNow &&
-        authorKeyHit(pendingAuthorKeys, authorSlug, authorName);
+      var isPendingAuthorNow =
+        authorKeyHit(pendingAuthorKeys, authorSlug, authorName, true);
+      var isPendingNow = !isDoneNow && isPendingAuthorNow;
       // 豁免只对分类/标签/筛选：待下作者没下过的、看过的视频不被
       // 这类 kind 隐藏；作者被明确屏蔽（哪怕挂着已看标/待下）、RED、
       // 自定义词、隐藏已下载仍隐藏，见 isExemptibleKind
@@ -1119,7 +1150,10 @@
       if (isBlockedKind(kind) || exemptShow) delete block.dataset.xvCatPending;
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
-      if (exemptShow && isExemptibleKind(kind)) kind = null; // 已看/待下只豁免分类标签筛选，明确屏蔽优先
+      if (exemptShow && isExemptibleKind(kind)) kind = null; // 已看只豁免分类筛选
+      // 待下作者是用户明确要下的：不被任何屏蔽/筛选/隐藏已下载藏掉
+      // （已下载的显示绿标、没下过的显示待下橙标），不然标记完视频就没了
+      if (isPendingAuthorNow) kind = null;
       if (kind === 'only' || isBlockedKind(kind)) {
         block.dataset.xvBlocked = kind;
         collapseAncestors(block, 'xvBlocked');
@@ -1144,7 +1178,7 @@
      } catch (e) { safe(function () { throw e; }, 'oneCard'); }
     });
     safe(sortThumbBlocks, 'sort');
-    // 广告/菜单/顶栏/标签页这些全页扫描很贵，以前每次重判都跑；
+    // 广告/菜单/顶栏/标签页排版这些全页扫描很贵，以前每次重判都跑；
     // 现在最多约 1.2 秒跑一次，改了设置立刻跑。卡片屏蔽本身不延迟。
     var nowMs = Date.now();
     if (settingsVersion !== extrasSettingsVersion || nowMs - extrasLastRun > 1200) {
@@ -1154,13 +1188,12 @@
       safe(applyAds, 'ads');
       safe(applyPromoBar, 'promoBar');
       safe(applyMenuLinks, 'menuLinks');
-      safe(setupTagsPageBlockButtons, 'tagsBlockBtns');
-      safe(refreshTagsPageBlockButtons, 'tagsBlockBtns');
+      safe(setupTagsPageLayout, 'tagsLayout');
       safe(translateTagsPage, 'translateTags');
       lastRedPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     } else if (!extrasTimer) {
       // 节流尾随补跑：这轮被节流挡下的 extras，1.2 秒到期后补跑一次，
-      // 不然页面静下来后广告/菜单/标签按钮永远停在旧状态
+      // 不然页面静下来后广告/菜单永远停在旧状态
       extrasTimer = setTimeout(function () {
         extrasTimer = null;
         applyBlocking();
@@ -1482,7 +1515,47 @@
     var favHead = el('div', 'display:flex;align-items:center;gap:8px;margin-top:12px');
     favHead.appendChild(el('span', 'font-weight:700;flex:1',
       '收藏作者（' + favs.length + ' 个）'));
+    if (favs.length) {
+      favHead.appendChild(mkBtn('检查更新', BTN + ';padding:6px 12px;font-size:13px;flex:none',
+        function () {
+          showToast('正在检查收藏作者更新…');
+          checkFavoriteUpdates(true, function (msg) {
+            showToast(msg);
+            openBlockSettingsRefresh(prevMode);
+          });
+        }));
+    }
     authorNodes.push(favHead);
+    // 待看更新：查到有新视频的作者列在这里，点开直达并消掉
+    var favPending = favUpdatesPending();
+    var favPendingSlugs = Object.keys(favPending);
+    if (favPendingSlugs.length) {
+      var pendingBox = el('div', 'border:1px solid rgba(43,127,255,.45);' +
+        'border-radius:18px;padding:2px 10px;margin-top:8px;' +
+        'background:rgba(43,127,255,.10)');
+      favPendingSlugs.forEach(function (slugKey) {
+        var u = favPending[slugKey];
+        var row = el('div', 'display:flex;align-items:center;gap:10px;' +
+          'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
+        var link = el('a', 'color:#9ecbff;text-decoration:none;flex:1;' +
+          'overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+          u.name + ' 更新了 ' + u.newCount + ' 个新视频' +
+          (u.title ? ' · ' + u.title : ''));
+        link.href = location.origin + (u.base || '/channels/') +
+          encodeURIComponent(slugKey);
+        link.addEventListener('click', function () {
+          clearFavUpdate(slugKey);
+        });
+        row.appendChild(link);
+        row.appendChild(mkBtn('知道了', BTN + ';padding:6px 12px;font-size:13px;flex:none',
+          function () {
+            clearFavUpdate(slugKey);
+            openBlockSettingsRefresh(prevMode);
+          }));
+        pendingBox.appendChild(row);
+      });
+      authorNodes.push(pendingBox);
+    }
     if (favs.length) {
       var favList = el('div', 'max-height:150px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
         'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-top:8px');
@@ -1632,7 +1705,7 @@
     pasteInput.placeholder = '或者把导出的设置粘贴到这里，再点「粘贴导入」';
 
 
-    // 屏蔽分类分组：常用分类多选 + 自定义
+    // 屏蔽分类分组：只留网站真分类多选
     var catNodes = [];
     var catGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px');
     catGrid.appendChild(chip('总开关', 'categoryBlock'));
@@ -1650,8 +1723,7 @@
           s.categories = list;
           var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
           if (syncMap[slug]) {
-            s[syncMap[slug]] = list.indexOf(slug) !== -1 ||
-              (s.customCategories || []).indexOf(slug) !== -1;
+            s[syncMap[slug]] = list.indexOf(slug) !== -1;
           }
           saveBlockSettings(s);
           applyBlocking();
@@ -1660,179 +1732,6 @@
     }
     SITE_CATEGORIES.forEach(function (item) { catGrid.appendChild(catBtn(item)); });
     catNodes.push(catGrid);
-    // 更多分类（标签）：默认折叠，可搜索，选中的直接露出来
-    var extraWrap = el('div', 'margin-top:8px');
-    var extraGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;margin-top:6px');
-    var extraSearch = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:16px;background:rgba(148,184,255,.10);color:#fff;padding:9px 12px;' +
-      'font-size:14px;outline:none;margin-top:6px;display:none');
-    extraSearch.type = 'text';
-    extraSearch.placeholder = '搜分类，如：按摩 / cosplay';
-    var extraOpen = EXTRA_CATEGORIES.some(function (item) {
-      return (s.categories || []).indexOf(item[0]) !== -1;
-    });
-    function renderExtra() {
-      extraGrid.innerHTML = '';
-      var q = extraSearch.value.trim().toLowerCase();
-      EXTRA_CATEGORIES.filter(function (item) {
-        return !q || item[1].toLowerCase().indexOf(q) !== -1 ||
-          item[0].indexOf(q) !== -1;
-      }).forEach(function (item) { extraGrid.appendChild(catBtn(item)); });
-      extraGrid.style.display = extraOpen || q ? 'grid' : 'none';
-      extraSearch.style.display = extraOpen || q ? 'block' : 'none';
-    }
-    extraSearch.addEventListener('input', renderExtra);
-    extraWrap.appendChild(mkBtn('更多分类（' + EXTRA_CATEGORIES.length + ' 个）',
-      BTN + ';width:100%', function () { extraOpen = !extraOpen; renderExtra(); }));
-    extraWrap.appendChild(extraSearch);
-    extraWrap.appendChild(extraGrid);
-    renderExtra();
-    catNodes.push(extraWrap);
-    // 已屏蔽标签/分类：像屏蔽作者那样一条一条列，单个撤回；
-    // 输入框只负责加新的，不再把已有的一长串塞回输入框改。
-    function syncCustomCats() {
-      var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
-      Object.keys(syncMap).forEach(function (slug) {
-        s[syncMap[slug]] = (s.categories || []).indexOf(slug) !== -1 ||
-          (s.customCategories || []).indexOf(slug) !== -1;
-      });
-    }
-    function catToast(msg, undoFn) {
-      // 提示要在面板重建后弹，不然会被新面板盖住看不见
-      setTimeout(function () {
-        showToast(msg, undoFn, undoFn ? '撤回' : undefined);
-      }, 60);
-    }
-    function categoryZhName(slug) {
-      var preset = SITE_CATEGORIES.concat(EXTRA_CATEGORIES).filter(function (item) {
-        return item[0] === slug;
-      })[0];
-      if (preset) return preset[1];
-      var dict = tagZhDict();
-      return dict[slug] || dict[slug.replace(/_/g, '-')] ||
-        composeTagZh(slug.replace(/_/g, '-')) || tagWordZh(slug) || '';
-    }
-    function categoryLabel(slug) {
-      var zh = categoryZhName(slug);
-      return zh && zh !== slug ? zh + '（' + slug + '）' : slug;
-    }
-    var blockedCatSlugs = [];
-    (s.customCategories || []).concat(s.categories || []).forEach(function (c) {
-      var slug = normCategory(c);
-      if (slug && blockedCatSlugs.indexOf(slug) === -1) blockedCatSlugs.push(slug);
-    });
-    catNodes.push(el('div', 'font-weight:700;margin-top:12px',
-      '已屏蔽标签/分类（' + blockedCatSlugs.length + ' 个）'));
-    if (blockedCatSlugs.length) {
-      var blockedCatList = el('div', 'max-height:190px;overflow-y:auto;' +
-        '-webkit-overflow-scrolling:touch;border:1px solid rgba(120,170,255,.18);' +
-        'border-radius:10px;padding:2px 10px;margin-top:8px');
-      blockedCatSlugs.forEach(function (slug) {
-        var row = el('div', 'display:flex;align-items:center;justify-content:space-between;' +
-          'gap:10px;padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
-        row.appendChild(el('span', 'overflow:hidden;text-overflow:ellipsis;' +
-          'white-space:nowrap;flex:1;min-width:0', categoryLabel(slug)));
-        row.appendChild(mkBtn('撤回', BTN + ';padding:6px 12px;font-size:13px;flex:none',
-          function () {
-            var wasPreset = (s.categories || []).some(function (c) {
-              return normCategory(c) === slug;
-            });
-            var wasCustom = (s.customCategories || []).some(function (c) {
-              return normCategory(c) === slug;
-            });
-            var drop = [slug].concat(CATEGORY_ALIASES[slug] || []);
-            s.categories = (s.categories || []).filter(function (c) {
-              return drop.indexOf(normCategory(c)) === -1;
-            });
-            s.customCategories = (s.customCategories || []).filter(function (c) {
-              return drop.indexOf(normCategory(c)) === -1;
-            });
-            syncCustomCats();
-            var okSave = saveBlockSettings(s);
-            applyBlocking();
-            openBlockSettingsRefresh(prevMode);
-            catToast(okSave
-              ? '已撤回 ' + (categoryZhName(slug) || slug)
-              : '保存失败，存储满了',
-            okSave ? function () {
-              if (wasPreset && (s.categories || []).indexOf(slug) === -1) {
-                s.categories.push(slug);
-              }
-              if (wasCustom && (s.customCategories || []).indexOf(slug) === -1) {
-                s.customCategories.push(slug);
-              }
-              s.categoryBlock = true;
-              syncCustomCats();
-              saveBlockSettings(s);
-              applyBlocking();
-              openBlockSettingsRefresh(prevMode);
-            } : null);
-          }));
-        blockedCatList.appendChild(row);
-      });
-      catNodes.push(blockedCatList);
-    } else {
-      catNodes.push(line('还没有屏蔽的标签/分类。点上面的分类，或在下面输入英文名添加。'));
-    }
-    var customCatInput = el('input', 'flex:1;min-width:0;box-sizing:border-box;' +
-      'border:1px solid rgba(255,255,255,.10);border-radius:18px;' +
-      'background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;' +
-      'font-size:14px;outline:none');
-    customCatInput.type = 'text';
-    customCatInput.placeholder = '加新的标签/分类英文名，逗号分开';
-    function addCustomCats() {
-      var parsed = Array.from(new Set(customCatInput.value.split(/[,，]/)
-        .map(normCategory).filter(Boolean)));
-      if (!parsed.length) {
-        catToast('先填要加的标签/分类英文名');
-        return;
-      }
-      var already = [], added = [];
-      var prevCats = {
-        categories: (s.categories || []).slice(),
-        customCategories: (s.customCategories || []).slice(),
-        categoryBlock: s.categoryBlock, ai: s.ai, fat: s.fat, ebony: s.ebony
-      };
-      parsed.forEach(function (slug) {
-        if (blockedCatSlugs.indexOf(slug) !== -1) { already.push(slug); return; }
-        var isPreset = SITE_CATEGORIES.concat(EXTRA_CATEGORIES).some(function (item) {
-          return item[0] === slug;
-        });
-        if (isPreset) s.categories = (s.categories || []).concat([slug]);
-        else s.customCategories = (s.customCategories || []).concat([slug]);
-        added.push(slug);
-      });
-      if (!added.length) {
-        catToast(already.length === 1 ? '已屏蔽 ' + already[0] : '已屏蔽 ' + already.length + ' 个');
-        return;
-      }
-      s.categoryBlock = true;
-      syncCustomCats();
-      var okSave = saveBlockSettings(s);
-      applyBlocking();
-      openBlockSettingsRefresh(prevMode);
-      catToast(okSave
-        ? (added.length === 1 ? '已屏蔽 ' + added[0]
-          : '已屏蔽 ' + added.length + ' 个')
-        : '保存失败，存储满了',
-      okSave ? function () {
-        s.categories = prevCats.categories;
-        s.customCategories = prevCats.customCategories;
-        s.categoryBlock = prevCats.categoryBlock;
-        s.ai = prevCats.ai; s.fat = prevCats.fat; s.ebony = prevCats.ebony;
-        saveBlockSettings(s);
-        applyBlocking();
-        openBlockSettingsRefresh(prevMode);
-      } : null);
-    }
-    customCatInput.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); addCustomCats(); }
-    });
-    var customCatRow = el('div', 'display:flex;gap:8px;margin-top:8px');
-    customCatRow.appendChild(customCatInput);
-    customCatRow.appendChild(mkBtn('添加', BTN_RED + ';flex:none;padding:10px 16px',
-      addCustomCats));
-    catNodes.push(customCatRow);
     // B 抽屉标签式（用户 2027-01-02 选定）：屏蔽/标记/筛选/名单四页，
     // 一页只露一组，不再一长页滚到底；切页和开关刷新都留在当前页。
     var tabDefs = [['block', '屏蔽'], ['mark', '标记'],
@@ -1860,8 +1759,7 @@
       tabBody = [
         groupTitle('一键屏蔽'),
         blockRow,
-    section('分类（已选 ' +
-      ((s.categories || []).length + (s.customCategories || []).length) + ' 个）',
+    section('分类（已选 ' + (s.categories || []).length + ' 个）',
       catNodes, true),
     section('词表', [
       line('自定义屏蔽词，逗号分开：'),
@@ -2167,10 +2065,6 @@
     if (/^\/gay(?:\/|$)/i.test(pathname)) return 'gay';
     m = pathname.match(/^\/switch-sexual-orientation\/([^/]+)\//i);
     if (m) return normCategory(dec(m[1]));
-    // 自定义分类也认菜单里可能出现的标签/语言入口；
-    // 标签名本身可能带数字后缀（如 xxx-2），不能像 /c/ 那样剥掉
-    m = pathname.match(/^\/(?:tags|lang)\/([^/]+)\/?$/i);
-    if (m) return normCategory(dec(m[1]));
     return '';
   }
   function isMenuLink(a) {
@@ -2401,6 +2295,22 @@
   function normAuthor(s) {
     return String(s || '').trim().toLowerCase();
   }
+  // 待下是正向名单：slug 写法（下划线/连字符/空格）和显示名
+  // 任一对上就算，免得作者链接换个写法待下就认不出来、视频被屏蔽没了
+  function normAuthorLoose(s) {
+    var v = String(s || '').trim().toLowerCase();
+    try { v = decodeURIComponent(v); } catch (e) {}
+    return v.replace(/^@+/, '').replace(/[\s_.-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+  function pendingEntryMatches(a, slug, name) {
+    if (typeof a === 'string') a = { slug: a, name: a };
+    if (!a || typeof a !== 'object') return false;
+    var s = normAuthorLoose(slug), n = normAuthorLoose(name);
+    var as = normAuthorLoose(a.slug), an = normAuthorLoose(a.name);
+    return !!((s && (s === as || s === an)) ||
+      (n && (n === an || n === as)));
+  }
   function authorEntryMatches(a, slug, name) {
     // 条目有 slug 只认 slug（同名不同人不能误伤）；
     // 没 slug 的旧记录才退回认名字
@@ -2424,6 +2334,12 @@
     if (list.some(function (a) { return authorEntryMatches(a, slug, name); })) return false;
     list.push({ slug: slug, name: name });
     saveBlockedAuthors(list);
+    // 屏蔽和待下不能同时挂着：后点的算数，不然待下视频会被作者屏蔽藏掉
+    try {
+      saveJsonList('xvdl_pending_authors', pendingAuthors().filter(function (a) {
+        return !pendingEntryMatches(a, slug, name);
+      }));
+    } catch (e) {}
     return true;
   }
   function unblockAuthor(slug, name) {
@@ -2639,15 +2555,12 @@
     if (custom) current.custom = custom;
     var cats = cleanWordList(incoming.categories, 5000, '分类');
     if (cats) current.categories = cats.map(normCategory);
+    // 旧导出里的自定义标签：与真分类同名的并入，纯标签丢弃
     var customCats = cleanWordList(incoming.customCategories, 5000, '自定义分类');
     if (customCats) current.customCategories = customCats.map(normCategory);
-    // AI/肥胖/黑人只有一个开关：导入时分类与旧单独开关互相同步
     var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
     if (cats || customCats) {
-      var selectedCats = (current.categories || []).concat(current.customCategories || []);
-      Object.keys(syncMap).forEach(function (slug) {
-        current[syncMap[slug]] = selectedCats.indexOf(slug) !== -1;
-      });
+      sanitizeCategorySettings(current);
     } else {
       Object.keys(syncMap).forEach(function (slug) {
         var idx = current.categories.indexOf(slug);
@@ -2850,7 +2763,7 @@
   function isPendingAuthor(slug, name) {
     if (!normAuthor(slug) && !normAuthor(name)) return false;
     return pendingAuthors().some(function (a) {
-      return authorEntryMatches(a, slug, name);
+      return pendingEntryMatches(a, slug, name);
     });
   }
   function togglePendingAuthor(slug, name) {
@@ -2859,17 +2772,20 @@
     if (!slug && !name) return false;
     var list = pendingAuthors();
     var exists = list.some(function (a) {
-      return authorEntryMatches(a, slug, name);
+      return pendingEntryMatches(a, slug, name);
     });
     if (exists) {
       list = list.filter(function (a) {
-        return !authorEntryMatches(a, slug, name);
+        return !pendingEntryMatches(a, slug, name);
       });
       saveJsonList('xvdl_pending_authors', list);
       return false;
     }
     list.push({ slug: slug, name: name });
     saveJsonList('xvdl_pending_authors', list);
+    // 标了待下就把作者屏蔽撤掉：以前两份名单同时挂着，
+    // 作者屏蔽优先，待下视频直接没了
+    try { unblockAuthor(slug, name); } catch (e) {}
     return true;
   }
 
@@ -3758,49 +3674,86 @@
   var infiniteGeneration = 0; // 站内跳转代次，旧页的抓取结果回来直接丢弃
   var infiniteLoadToken = 0;
   var infinitePrefetch = null; // {url, gen, promise} 下一页预取，只抓不插
+  var infiniteLastUrl = ''; // 最近抓过的页地址，停住后靠它推下一页复活
+  var infiniteLoadingSince = 0; // 加载开始时间，卡死超时自愈
+  var infiniteWatchdogOn = false;
+  var infiniteCooldownUntil = 0; // 失败/真到末页后冷却，看门狗别无限重试
   // 下一页地址：实测首页是 a.next-page，分类/语言页是 .pagination a.dir.next，
   // 两者都在；再兜底用分页条 current 的 data-page+1 找对应链接。
   // baseUrl 必须是被抓那页的地址，拿当前页地址解析相对链接会解回原页，
   // 表现就是提示加载了下一页、内容还是原来的。
+  // 按地址推下一页：实测首页分页是 /new/1、/new/2…（显示页码 N 对应
+  // /new/{N-1}，首页本身是第 1 页），Show more 按钮没有 href。
+  // 所以 / -> /new/1，/new/1 -> /new/2，搜索 ?p=1 -> ?p=2。
+  // 以前推成 /1，抓回来不是下一页，无限滚动到底不加载。
+  function deriveNextFromUrl(base) {
+    try {
+      var bu = new URL(base);
+      var pm = bu.search.match(/([?&]p=)(\d+)/);
+      if (pm) {
+        bu.search = bu.search.replace(/([?&]p=)\d+/,
+          '$1' + (parseInt(pm[2], 10) + 1));
+        return bu.href;
+      }
+      var nm = bu.pathname.match(/^(.*\/)(\d+)\/?$/);
+      if (nm) { bu.pathname = nm[1] + (parseInt(nm[2], 10) + 1); return bu.href; }
+      if (bu.pathname === '/' || bu.pathname === '') {
+        if (bu.search) { bu.search += '&p=1'; return bu.href; }
+        bu.pathname = '/new/1'; return bu.href;
+      }
+      bu.pathname = bu.pathname.replace(/\/+$/, '') + '/1';
+      return bu.href;
+    } catch (e) { return ''; }
+  }
+  function usableHref(href, base) {
+    // 下一页箭头有时是 href="#" / javascript:，以前直接拿它当下一页，
+    // 解析回当前页后 validNextUrl 判无效、又堵死后面的兜底推导，
+    // infiniteNext 永远为空，到底只剩 Show more 不自动加载
+    if (!href || /^\s*(#|javascript:)/i.test(href)) return '';
+    try {
+      var u = new URL(href, base).href;
+      return u.split('#')[0] === String(base).split('#')[0] ? '' : u;
+    } catch (e) { return ''; }
+  }
   function nextPageUrl(doc, baseUrl) {
     var base = baseUrl || location.href;
     var a = doc.querySelector('a.next-page, a[rel="next"], ' +
       '.pagination a.dir.next, .pagination a.next');
-    if (a && a.getAttribute('href')) {
-      return new URL(a.getAttribute('href'), base).href;
-    }
-    // 首页底部只有 Show more 按钮、分页链接被网站藏起/改掉时，
-    // 按当前地址推下一页：/ -> /1，/1 -> /2，搜索 ?p=1 -> ?p=2。
-    // 以前这里返回空，infiniteNext 被清掉后到底也不再加载，
-    // 只剩网站的 Show more 按钮摆在页底（已屏蔽上千时最明显）。
-    if (doc.querySelector('#load-more-button, .load-more-button, ' +
-        'button[class*="load-more"], a[class*="load-more"]')) {
-      try {
-        var bu = new URL(base);
-        var pm = bu.search.match(/([?&]p=)(\d+)/);
-        if (pm) {
-          bu.search = bu.search.replace(/([?&]p=)\d+/,
-            '$1' + (parseInt(pm[2], 10) + 1));
-          return bu.href;
-        }
-        var nm = bu.pathname.match(/^(.*\/)(\d+)\/?$/);
-        if (nm) { bu.pathname = nm[1] + (parseInt(nm[2], 10) + 1); return bu.href; }
-        if (bu.pathname === '/' || bu.pathname === '') {
-          if (bu.search) { bu.search += '&p=1'; return bu.href; }
-          bu.pathname = '/1'; return bu.href;
-        }
-        bu.pathname = bu.pathname.replace(/\/+$/, '') + '/1';
-        return bu.href;
-      } catch (e) {}
-    }
+    var ah = a ? usableHref(a.getAttribute('href'), base) : '';
+    if (ah) return ah;
+    // 分页条真实链接优先：实测首页「最新 2 3 4 5 ... 1001」里
+    // 页码 2 的 href 是 /new/1、页码 3 是 /new/2（页码 N = /new/{N-1}），
+    // Show more 按钮没有 href。以前先按 Show more 推导、推成 /1 就返回，
+    // 永远走不到真实链接，抓的不是下一页、到底不加载。
+    try {
+      var bp = new URL(base).pathname.replace(/\/+$/, '') || '/';
+      var bm = bp.match(/^(.*)\/(\d+)$/);
+      var curNum = bm ? parseInt(bm[2], 10) : 0;
+      var parent = bm ? (bm[1] || '/') : bp;
+      // 首页 / 的下一页是 /new/1；/new/1 的下一页是 /new/2；
+      // 其它 /x/1 -> /x/2、/channels/x -> /channels/x/1 同理。
+      var want = bp === '/' ? '/new/1'
+        : (parent === '/' ? '' : parent) + '/' + (curNum + 1);
+      var links = doc.querySelectorAll('.pagination a[href]');
+      for (var li = 0; li < links.length; li++) {
+        var lh = usableHref(links[li].getAttribute('href'), base);
+        if (lh && new URL(lh).pathname.replace(/\/+$/, '') === want) return lh;
+      }
+    } catch (e) {}
     var cur = doc.querySelector('.pagination a.current[data-page]');
     if (cur) {
       var nextNum = parseInt(cur.getAttribute('data-page'), 10) + 1;
       var link = doc.querySelector(
         '.pagination a[data-page="' + nextNum + '"]');
-      if (link && link.getAttribute('href')) {
-        return new URL(link.getAttribute('href'), base).href;
-      }
+      var lh2 = link ? usableHref(link.getAttribute('href'), base) : '';
+      if (lh2) return lh2;
+    }
+    // 分页链接被网站藏起/改掉、只剩 Show more（无 href）时，
+    // 按当前地址推下一页：/ -> /new/1，/new/1 -> /new/2，搜索 ?p=1 -> ?p=2。
+    if (doc.querySelector('#load-more-button, .load-more-button, ' +
+        'button[class*="load-more"], a[class*="load-more"]')) {
+      var derived = deriveNextFromUrl(base);
+      if (derived) return derived;
     }
     return '';
   }
@@ -3832,19 +3785,33 @@
       // 分页同级递增：/1 -> /2、/channels/x/1 -> /channels/x/2
       // （following 是相对被抓页算的，离当前地址可能已隔好几页，只要求更大）
       if (pn && cn && pn.parent === cn.parent) return pn.num > cn.num;
-      // 子级页码：/ -> /1、/channels/x -> /channels/x/1 或 /videos/1
-      if (pn && (cur === '/' ? pn.parent === '/'
-          : (pn.parent === cur || pn.parent === cur + '/videos'))) return true;
+      // 首页分页在 /new/ 下面：/ -> /new/1 -> /new/2…（页码 N = /new/{N-1}）。
+      // 以前只认 / -> /1，真实的 /new/1 被判无效，无限滚动到底不加载；
+      // following 已翻到 /new/2 时当前地址还是 /，也要放行。
+      if (cur === '/' && pn && pn.parent === '/new') return pn.num >= 1;
+      // 子级页码：/channels/x -> /channels/x/1 或 /videos/1
+      if (pn && cur !== '/' &&
+          (pn.parent === cur || pn.parent === cur + '/videos')) return true;
       return false;
     } catch (e) { return false; }
   }
   function refreshInfiniteNext() {
-    if (infiniteStopped) { infiniteNext = ''; return ''; }
     if (infiniteNext && infiniteVisited.has(infiniteNext)) infiniteNext = '';
     if (!validNextUrl(infiniteNext)) {
       infiniteNext = nextPageUrl(document, location.href);
-      if (!validNextUrl(infiniteNext)) infiniteNext = '';
+      if (!validNextUrl(infiniteNext) || infiniteVisited.has(infiniteNext)) {
+        // 原页链接推不出/已抓过时，按最近抓过的页地址往后推：
+        // 以前 infiniteStopped 一置位就永久停住，用户滚到底也不再加载
+        var cand = infiniteLastUrl ? deriveNextFromUrl(infiniteLastUrl) : '';
+        var guard = 0;
+        while (cand && infiniteVisited.has(cand) && guard++ < 10) {
+          cand = deriveNextFromUrl(cand);
+        }
+        infiniteNext = (cand && validNextUrl(cand) &&
+          !infiniteVisited.has(cand)) ? cand : '';
+      }
     }
+    if (infiniteNext) infiniteStopped = false;
     return infiniteNext;
   }
   // 用户决定（2027-01-02）：分类/语言/分区页不用无限滚动，
@@ -3854,15 +3821,18 @@
   }
   var infiniteCheckTimer = null;
   function nearPageBottom() {
-    if (window.innerHeight + window.scrollY >=
+    var vh = (window.visualViewport && window.visualViewport.height) ||
+      window.innerHeight;
+    if (vh + window.scrollY >=
         document.documentElement.scrollHeight - 800) return true;
     // 网站 Show more / 分页条已经露出来就是到底了：
-    // 页脚和悬浮按钮占高时，只按 scrollHeight 算会差一截不触发
-    var btn = document.querySelector(
+    // 页脚和悬浮按钮占高时，只按 scrollHeight 算会差一截不触发。
+    // 查全部匹配：第一个可能是隐藏的旧按钮，只看它会误判没到底
+    var btns = document.querySelectorAll(
       '#load-more-button, .load-more-button, .pagination');
-    if (btn) {
-      var r = btn.getBoundingClientRect();
-      if (r.height > 0 && r.top < window.innerHeight + 800) return true;
+    for (var i = 0; i < btns.length; i++) {
+      var r = btns[i].getBoundingClientRect();
+      if (r.height > 0 && r.top < vh + 800 && r.bottom > -800) return true;
     }
     return false;
   }
@@ -3878,7 +3848,18 @@
   // 恢复以前的抓取式无限滚动（v3.9.51 前）：脚本自己抓下一页
   // 把新卡片插入列表，不点网站 Show more 按钮。去重/锚点/计数
   // 修复保留在 applyBlocking 里，重复卡会被清掉且不重复计数。
-  function checkInfiniteScroll() {
+  function settledVisibleCount(limit) {
+    var n = 0;
+    var all = document.querySelectorAll('.thumb-block');
+    for (var i = 0; i < all.length && n < limit; i++) {
+      var b = all[i];
+      if (!b.hasAttribute('data-xv-blocked') &&
+          !b.hasAttribute('data-xv-ad-hidden') &&
+          !b.hasAttribute('data-xv-cat-pending')) n++;
+    }
+    return n;
+  }
+  function checkInfiniteScroll(fromUserScroll) {
     if (isVideoPage || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
     if (Date.now() < suppressInfiniteUntil) {
@@ -3892,20 +3873,12 @@
       }
       return;
     }
-    // 屏蔽太多时整页只剩一两个可见、页面也不短（隐藏卡还占着
-    // 列表位置算高度时更明显）：可见不足 8 个就继续补下一页，
-    // 不然主页看着就一个视频。补到够了/连翻上限就停。
-    // 分类还没判完的卡不算数：它们随时可能被藏，以前算进去会让
-    // 补页停住、等判定慢慢回来才发现又没几个可见了。
-    var settledVisible = 0;
-    var allBlocks = document.querySelectorAll('.thumb-block');
-    for (var bi = 0; bi < allBlocks.length && settledVisible < 8; bi++) {
-      var bb = allBlocks[bi];
-      if (!bb.hasAttribute('data-xv-blocked') &&
-          !bb.hasAttribute('data-xv-ad-hidden') &&
-          !bb.hasAttribute('data-xv-cat-pending')) settledVisible++;
-    }
-    if (!nearPageBottom() && settledVisible >= 8) {
+    // 主页可见满 20 个就别自动滚/补页了（用户 2027-01-02）：
+    // 不足 20 才自动补到 20；满了只有用户自己滚到底才再加载一页。
+    // 分类还没判完的卡不算数：它们随时可能被藏。
+    var settledVisible = settledVisibleCount(20);
+    if (settledVisible >= 20 && !fromUserScroll) return;
+    if (!nearPageBottom() && settledVisible >= 20) {
       // 还没到底但离底部不远：先把下一页抓回来放着（只抓不插），
       // 真滚到底时直接插入，不用现等网络
       if (document.documentElement.scrollHeight -
@@ -3914,6 +3887,13 @@
         prefetchInfiniteNext();
       }
       return;
+    }
+    if (Date.now() < infiniteCooldownUntil) return;
+    if (infiniteLoading && infiniteLoadingSince &&
+        Date.now() - infiniteLoadingSince > 25000) {
+      // 加载卡死（请求挂起超过 fetch 超时还没回来）别永久停住
+      infiniteLoading = false;
+      infiniteLoadingSince = 0;
     }
     if (!refreshInfiniteNext()) return;
     if (infiniteChain >= 20 && !infiniteLoading) {
@@ -3931,6 +3911,8 @@
   function setupInfiniteScroll() {
     infinitePrefetch = null; // 站内跳转后旧页预取作废
     infiniteStopped = false;
+    infiniteLastUrl = '';
+    infiniteLoadingSince = 0;
     infiniteChain = 0;
     infiniteVisited = new Set([location.href.split('#')[0]]);
     if (isVideoPage || isCategoryLikePage()) { infiniteNext = ''; return; }
@@ -3940,25 +3922,37 @@
       infiniteListenerOn = true;
       var lastScrollCheck = 0;
       window.addEventListener('scroll', function () {
-        if (Date.now() < suppressInfiniteUntil) return;
+        if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
         infiniteChain = 0; // 用户真滚动了，连翻额度重新算
+        infiniteCooldownUntil = 0;
         // 滚动事件一秒几十次、卡片上千张时每次全扫很卡，节流到 100ms
         var nowS = Date.now();
         if (nowS - lastScrollCheck < 100) return;
         lastScrollCheck = nowS;
-        checkInfiniteScroll();
+        checkInfiniteScroll(true);
       }, { passive: true });
       document.addEventListener('scroll', function () {
-        if (Date.now() < suppressInfiniteUntil) return;
+        if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
         infiniteChain = 0;
+        infiniteCooldownUntil = 0;
         var nowS2 = Date.now();
         if (nowS2 - lastScrollCheck < 100) return;
         lastScrollCheck = nowS2;
-        checkInfiniteScroll();
+        checkInfiniteScroll(true);
       }, { passive: true, capture: true });
     }
     // 页面太短（屏蔽太多）时不用等滚动，进页面就自动补
     setTimeout(checkInfiniteScroll, 900);
+    // 看门狗：已到底静止时滚动事件不再来（滑不动了），
+    // 上一轮检查若因加载中/抑制/链上限被吞掉，没人再触发就永久停。
+    // 每 1.5 秒复查一次：没到底且可见够时 check 直接返回，不抓页。
+    if (!infiniteWatchdogOn) {
+      infiniteWatchdogOn = true;
+      setInterval(function () {
+        if (document.hidden) return;
+        checkInfiniteScroll();
+      }, 1500);
+    }
   }
   function activateLazyImages(root) {
     (root || document).querySelectorAll('.thumb-block img').forEach(function (img) {
@@ -4059,13 +4053,20 @@
     if (!blockSettings().infiniteScroll) return;
     if (infiniteChain >= 20) return; // 连翻上限，用户滚动后重置
     if (infiniteVisited.has(infiniteNext)) {
-      infiniteStopped = true;
-      infiniteNext = '';
-      return;
+      // 已抓过就往后推一页接着抓，别永久停住
+      var skip = deriveNextFromUrl(infiniteNext);
+      var sguard = 0;
+      while (skip && infiniteVisited.has(skip) && sguard++ < 10) {
+        skip = deriveNextFromUrl(skip);
+      }
+      if (!skip || !validNextUrl(skip)) { infiniteNext = ''; return; }
+      infiniteNext = skip;
     }
     infiniteLoading = true;
+    infiniteLoadingSince = Date.now();
     infiniteChain++; // 每次真加载都计数，schedule 触发的也算
     var url = infiniteNext;
+    infiniteLastUrl = url;
     var gen = infiniteGeneration;
     var token = ++infiniteLoadToken;
     infiniteVisited.add(url);
@@ -4123,6 +4124,16 @@
         infiniteNext = (following && following !== url &&
           !infiniteVisited.has(following) &&
           validNextUrl(following)) ? following : '';
+        if (!infiniteNext) {
+          // following 推不出（箭头是空锚点/链接被改）时按本页地址推，
+          // 以前直接 stopped，滚到底只剩 Show more 不再自动加载
+          var cand2 = deriveNextFromUrl(url);
+          var g2 = 0;
+          while (cand2 && infiniteVisited.has(cand2) && g2++ < 10) {
+            cand2 = deriveNextFromUrl(cand2);
+          }
+          infiniteNext = (cand2 && validNextUrl(cand2)) ? cand2 : '';
+        }
         if (!infiniteNext) infiniteStopped = true;
         addedBlocks.forEach(function (b) { activateLazyImages(b); });
         applyBlocking();
@@ -4144,19 +4155,23 @@
         // 新增已判定的可见太少（大多被屏蔽/分类还没判完）立刻再翻
         // 一页补，不等 350ms；同时预取再下一页，网络和插入重叠跑。
         // 连翻上限 20 页（屏蔽上千时一页可见没几个），用户滚动重置。
-        if (infiniteNext && (settledNew < 16 || nearPageBottom())) {
+        var settledTotal = settledVisibleCount(20);
+        if (infiniteNext && settledTotal < 20) {
           infiniteLoading = false; // 本页已插入，放行预取/连翻（token 防旧回调误清）
           prefetchInfiniteNext();
         }
-        if (infiniteNext && infiniteChain < 20 &&
-            (settledNew < 8 || nearPageBottom())) {
+        // 可见满 20 就停，不连翻；用户滚到底会再触发一页
+        if (infiniteNext && infiniteChain < 20 && settledTotal < 20) {
           setTimeout(function () {
             if (gen === infiniteGeneration) loadNextPage();
           }, 50);
         }
-      } else if (following && following !== url &&
-          !infiniteVisited.has(following) &&
-          validNextUrl(following) && infiniteChain < 20) {
+      } else if (doc.querySelectorAll('.thumb-block').length &&
+          ((following && following !== url &&
+          !infiniteVisited.has(following) && validNextUrl(following)) ||
+          (following = deriveNextFromUrl(url),
+           following && !infiniteVisited.has(following) &&
+           validNextUrl(following))) && infiniteChain < 20) {
         // 整页都是已有的（首页排行变动、翻了上千张后重复页常见）：
         // 以前直接清掉 infiniteNext 永久停住，到底只剩 Show more。
         // 现在跳过这一页接着抓后面的，连跳也算进连翻计数防死循环。
@@ -4166,9 +4181,11 @@
           if (gen === infiniteGeneration) loadNextPage();
         }, 50);
       } else {
-        // 真没下一页了才停
+        // 真没下一页了才停；冷却 60 秒防看门狗反复抓末页，
+        // 用户再往下滚会清冷却重试
         infiniteStopped = true;
         infiniteNext = '';
+        infiniteCooldownUntil = Date.now() + 60000;
         showToast('下一页没有新视频，已停止自动加载');
       }
     }).catch(function () {
@@ -4185,25 +4202,62 @@
         }, Math.min(15000, 2000 * fails));
       } else {
         loadNextPage._fails = 0;
+        infiniteCooldownUntil = Date.now() + 60000;
         showToast('下一页加载失败，检查网络后往下滚重试');
       }
     }).then(function () {
-      if (token === infiniteLoadToken) infiniteLoading = false;
+      if (token === infiniteLoadToken) {
+        infiniteLoading = false;
+        infiniteLoadingSince = 0;
+      }
+      // 加载完复查一次：还到底/可见还不够就接着补，
+      // 别等用户再滚（到底滑不动时滚动事件不会来）
+      if (gen === infiniteGeneration) scheduleInfiniteCheck();
     });
   }
 
-  /* ---- 收藏作者更新提醒 ---- */
-  function checkFavoriteUpdates() {
+  /* ---- 收藏作者更新推送 ----
+   * 每 6 小时查一次收藏作者的视频总数，有新增就汇总推送一条
+   * （多个作者一起报，不刷屏），并记进「待看更新」列表：
+   * 提示错过了也没关系，屏蔽设置里能看到谁更新了、点开直达，
+   * 进过作者主页就自动消掉。设置里也能手动立即检查。
+   */
+  function favUpdatesPending() {
+    try {
+      var v = JSON.parse(localStorage.getItem('xvdl_fav_updates') || '{}');
+      return (v && typeof v === 'object') ? v : {};
+    } catch (e) { return {}; }
+  }
+  function saveFavUpdatesPending(map) {
+    try {
+      localStorage.setItem('xvdl_fav_updates', JSON.stringify(map));
+    } catch (e) {}
+  }
+  function clearFavUpdate(slug) {
+    if (!slug) return;
+    var pending = favUpdatesPending();
+    var key = String(slug).toLowerCase();
+    if (pending[key]) {
+      delete pending[key];
+      saveFavUpdatesPending(pending);
+    }
+  }
+  function checkFavoriteUpdates(force, onDone) {
     var favs = favoriteAuthors();
-    if (!favs.length) return;
+    if (!favs.length) {
+      if (onDone) onDone('还没有收藏作者');
+      return;
+    }
     var last = 0;
     try { last = parseInt(localStorage.getItem('xvdl_fav_check_time') || '0', 10); }
     catch (e) {}
-    if (Date.now() - last < 6 * 60 * 60 * 1000) return;
+    if (!force && Date.now() - last < 6 * 60 * 60 * 1000) return;
     try { localStorage.setItem('xvdl_fav_check_time', String(Date.now())); } catch (e) {}
     var state = {};
     try { state = JSON.parse(localStorage.getItem('xvdl_fav_check') || '{}'); }
     catch (e) {}
+    var pending = favUpdatesPending();
+    var updates = [];
     var chain = Promise.resolve();
     favs.slice(0, 30).forEach(function (fav) {
       chain = chain.then(function () {
@@ -4220,10 +4274,18 @@
               var count = data.nb_videos || data.videos.length;
               var prev = state[slug];
               if (prev && count > prev) {
-                showToast('收藏作者 ' + (fav.name || slug) + ' 更新了 ' +
-                  (count - prev) + ' 个新视频', function () {
-                  location.href = location.origin + bases[i] + encodeURIComponent(slug);
-                }, '去看看');
+                var first = data.videos[0] || {};
+                var latestTitle = decodeEntities(
+                  first.tf || first.title || '');
+                updates.push({
+                  slug: slug, name: fav.name || slug,
+                  newCount: count - prev, base: bases[i],
+                  title: latestTitle
+                });
+                pending[String(slug).toLowerCase()] = {
+                  name: fav.name || slug, newCount: count - prev,
+                  base: bases[i], title: latestTitle, at: Date.now()
+                };
               }
               state[slug] = count;
               try {
@@ -4236,48 +4298,35 @@
         return attempt(0);
       });
     });
-  }
-
-  /* ---- 标签一键屏蔽 / 视频页翻译 ---- */
-  function setupTagBlocking() {
-    if (!isVideoPage) return;
-    document.querySelectorAll('a[href*="/tags/"]').forEach(function (a) {
-      if (a.dataset.xvTagBound) return;
-      a.dataset.xvTagBound = '1';
-      var tag = (a.textContent || '').trim();
-      if (!tag) return;
-      var x = el('button', 'border:0;border-radius:999px;background:rgba(230,33,23,.85);' +
-        'color:#fff;width:20px;height:20px;line-height:20px;font-size:12px;' +
-        'cursor:pointer;margin-left:4px;vertical-align:middle;' +
-        '-webkit-tap-highlight-color:transparent', '×');
-      x.title = '屏蔽这个标签';
-      x.addEventListener('click', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        // 按链接里的 slug 写自定义分类（真标签判定），不写标题自定义词：
-        // 显示名可能是中文/带空格，写进 custom 永远判不中还误伤标题
-        var slug = tagSlugOfLink(a);
-        if (!slug) { showToast('这个标签认不出来，没屏蔽'); return; }
-        var s = blockSettings();
-        var prevCats = (s.customCategories || []).slice();
-        var prevOn = s.categoryBlock;
-        if ((s.customCategories || []).indexOf(slug) === -1) {
-          s.customCategories = (s.customCategories || []).concat([slug]);
+    chain.then(function () {
+      saveFavUpdatesPending(pending);
+      if (!updates.length) {
+        if (onDone) onDone('检查完了，收藏作者暂时没有新视频');
+        return;
+      }
+      var totalNew = updates.reduce(function (sum, u) {
+        return sum + u.newCount;
+      }, 0);
+      var text = updates.length === 1
+        ? '收藏作者 ' + updates[0].name + ' 更新了 ' + updates[0].newCount +
+          ' 个新视频'
+        : updates.length + ' 个收藏作者更新了，共 ' + totalNew + ' 个新视频';
+      // 能用系统通知就推一条（油猴环境），随播里走应用提示
+      try {
+        if (typeof GM_notification === 'function') {
+          GM_notification({ title: '收藏作者更新', text: text });
         }
-        s.categoryBlock = true;
-        if (!saveBlockSettings(s)) return;
-        applyBlocking();
-        showToast('已屏蔽 ' + tag, function () {
-          var s2 = blockSettings();
-          s2.customCategories = prevCats;
-          s2.categoryBlock = prevOn;
-          saveBlockSettings(s2);
-          applyBlocking();
-        }, '撤回');
-      });
-      a.parentElement.insertBefore(x, a.nextSibling);
+      } catch (e) {}
+      showToast(text, function () {
+        var u = updates[0];
+        location.href = location.origin + u.base +
+          encodeURIComponent(u.slug);
+      }, '去看看');
+      if (onDone) onDone(text);
     });
   }
+
+  /* ---- 视频页翻译 ---- */
   function translateVideoPage() {
     if (!isVideoPage || !blockSettings().translate) return;
     var titleEl = document.querySelector('h1, .page-title, #main h2');
@@ -4701,108 +4750,14 @@
   }
   function tagZhDict() {
     var dict = {};
-    SITE_CATEGORIES.concat(EXTRA_CATEGORIES).forEach(function (pair) {
+    SITE_CATEGORIES.forEach(function (pair) {
       dict[pair[0].replace(/_/g, '-')] = pair[1];
       dict[pair[0]] = pair[1];
     });
     Object.keys(TAG_ZH_EXTRA).forEach(function (k) { dict[k] = TAG_ZH_EXTRA[k]; });
     return dict;
   }
-  /* ---- 所有标签页一键屏蔽 ---- */
-  // /tags 每个标签旁加「屏蔽」小按钮：点一下加入屏蔽（预设分类进
-  // categories，其余标签进 customCategories，和屏蔽设置面板同一份
-  // 数据），已屏蔽的标签整格隐藏不显示；取消屏蔽在屏蔽设置里。
-  // 判定走视频页 categories+keywords 字段，所以标签也能判。
-  function tagSlugOfLink(a) {
-    var url;
-    try { url = new URL(a.getAttribute('href'), location.href); }
-    catch (e) { return ''; }
-    var m = url.pathname.match(/^\/tags\/([^/]+)\/?$/i);
-    if (!m) return '';
-    try { return normCategory(decodeURIComponent(m[1])); }
-    catch (e) { return normCategory(m[1]); }
-  }
-  function isPresetCategory(slug) {
-    return SITE_CATEGORIES.concat(EXTRA_CATEGORIES).some(function (item) {
-      return item[0] === slug;
-    });
-  }
-  function tagIsBlocked(slug, settings) {
-    return blockedCategorySet(settings).has(slug);
-  }
-  function paintTagBlockBtn(btn, blocked) {
-    btn.textContent = blocked ? '已屏蔽' : '屏蔽';
-    btn.setAttribute('aria-pressed', blocked ? 'true' : 'false');
-    btn.style.background = blocked ? '#e62117' : 'rgba(255,255,255,.14)';
-    btn.style.fontWeight = blocked ? '700' : '400';
-    var li = btn.parentElement;
-    // 已屏蔽整格隐藏（不划线留着）；在屏蔽设置里取消后恢复显示
-    if (li) li.style.display = blocked ? 'none' : 'flex';
-    var a = li ? li.querySelector('a[href*="/tags/"]') : null;
-    if (a) { a.style.opacity = ''; a.style.textDecoration = ''; }
-  }
-  var tagsRefreshSig = '';
-  function refreshTagsPageBlockButtons() {
-    if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
-    var btns = document.querySelectorAll('.xv-tag-block-btn');
-    var sig = location.pathname + '|' + settingsVersion + '|' + btns.length;
-    if (sig === tagsRefreshSig) return;
-    tagsRefreshSig = sig;
-    var settings = blockSettings();
-    var blockedSet = settings.categoryBlock ? blockedCategorySet(settings) : new Set();
-    btns.forEach(function (btn) {
-      paintTagBlockBtn(btn, blockedSet.has(btn.dataset.xvTagSlug));
-    });
-  }
-  function toggleTagBlock(slug, name) {
-    var s = blockSettings();
-    // 总开关关着时按钮显示「屏蔽」，点下去是加入并打开总开关，
-    // 不能因为名单里已有就当取消（那样点了像没反应还把名单删了）
-    var blocked = s.categoryBlock && tagIsBlocked(slug, s);
-    var prev = {
-      categories: (s.categories || []).slice(),
-      customCategories: (s.customCategories || []).slice(),
-      categoryBlock: s.categoryBlock, ai: s.ai, fat: s.fat, ebony: s.ebony
-    };
-    if (blocked) {
-      var drop = [slug].concat(CATEGORY_ALIASES[slug] || []);
-      s.categories = (s.categories || []).filter(function (c) {
-        return drop.indexOf(normCategory(c)) === -1;
-      });
-      s.customCategories = (s.customCategories || []).filter(function (c) {
-        return drop.indexOf(normCategory(c)) === -1;
-      });
-    } else if (isPresetCategory(slug)) {
-      if ((s.categories || []).indexOf(slug) === -1) s.categories.push(slug);
-      s.categoryBlock = true;
-    } else {
-      if ((s.customCategories || []).indexOf(slug) === -1) {
-        s.customCategories.push(slug);
-      }
-      s.categoryBlock = true;
-    }
-    var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
-    Object.keys(syncMap).forEach(function (k) {
-      s[syncMap[k]] = (s.categories || []).indexOf(k) !== -1 ||
-        (s.customCategories || []).indexOf(k) !== -1;
-    });
-    if (!saveBlockSettings(s)) {
-      showToast('保存失败，存储满了');
-      return;
-    }
-    applyBlocking();
-    refreshTagsPageBlockButtons();
-    showToast((blocked ? '已取消 ' : '已屏蔽 ') + name, function () {
-      var s2 = blockSettings();
-      s2.categories = prev.categories;
-      s2.customCategories = prev.customCategories;
-      s2.categoryBlock = prev.categoryBlock;
-      s2.ai = prev.ai; s2.fat = prev.fat; s2.ebony = prev.ebony;
-      saveBlockSettings(s2);
-      applyBlocking();
-      refreshTagsPageBlockButtons();
-    }, '撤回');
-  }
+  /* ---- 标签页排版（只配合翻译，不再屏蔽标签） ---- */
   // 只认标签列表 ul.tags-list 里的项：顶部字母索引是
   // .stripe 里的 /tags/a、/tags/09，不是标签，不能加按钮/翻译。
   function tagsListLinks() {
@@ -4812,17 +4767,15 @@
   function isTagIndexSlug(slug) {
     return /^[a-z]$/.test(slug) || slug === '09';
   }
-  function setupTagsPageBlockButtons() {
+  function setupTagsPageLayout() {
     if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
-    // 清掉旧版误加到字母索引/标题上的按钮
+    // 清掉旧版的标签屏蔽按钮，恢复被它藏掉的整格
     document.querySelectorAll('.xv-tag-block-btn').forEach(function (btn) {
-      if (!btn.closest || !btn.closest('ul.tags-list')) btn.remove();
+      var li = btn.parentElement;
+      btn.remove();
+      if (li && li.style.display === 'none') li.style.display = 'flex';
     });
-    var settings = blockSettings();
-    var blockedSet = settings.categoryBlock ? blockedCategorySet(settings) : new Set();
-    // 恢复网站两列：上一版把 li 改成整行 flex，网站原两列
-    // (inline-block/float)被挤成一列。改在 ul 上定两列网格，
-    // li 只在自己格子里排，标签名完整优先可换行不截断。
+    // 恢复网站两列，翻译中文跟在标签名后面完整显示不截断
     document.querySelectorAll('ul.tags-list').forEach(function (ul) {
       if (!ul.querySelector('a[href*="/tags/"]')) return;
       ul.style.display = 'grid';
@@ -4831,13 +4784,15 @@
       ul.style.rowGap = '2px';
     });
     tagsListLinks().forEach(function (a) {
-      var slug = tagSlugOfLink(a);
+      var slug = '';
+      var m = (a.getAttribute('href') || '').match(/\/tags\/([^/?#]+)/i);
+      if (m) {
+        try { slug = decodeURIComponent(m[1]).toLowerCase(); }
+        catch (e) { slug = m[1].toLowerCase(); }
+      }
       if (!slug || isTagIndexSlug(slug) || !a.parentElement) return;
-      var b = a.querySelector('b');
-      var name = ((b && b.textContent) || slug).trim() || slug;
       var li = a.parentElement;
-      li.style.display = blockedSet.has(slug) ? 'none' : 'flex';
-      if (a.dataset.xvTagBlockBound) return; // 已排好的只更新显隐，不重复写一堆样式
+      if (li.style.display === 'none') li.style.display = 'flex';
       li.style.alignItems = 'flex-start';
       li.style.gap = '4px';
       li.style.minWidth = '0';
@@ -4850,6 +4805,7 @@
       a.style.flex = '1 1 auto';
       a.style.minWidth = '0';
       a.style.whiteSpace = 'normal';
+      var b = a.querySelector('b');
       if (b) {
         b.style.overflow = 'visible';
         b.style.textOverflow = 'clip';
@@ -4864,21 +4820,6 @@
       }
       var badge = a.querySelector('.navbadge');
       if (badge) badge.style.flex = 'none';
-      if (a.dataset.xvTagBlockBound) return;
-      a.dataset.xvTagBlockBound = '1';
-      var btn = el('button', 'border:0;border-radius:999px;padding:1px 7px;' +
-        'color:#fff;font-size:11px;line-height:1.5;cursor:pointer;flex:none;' +
-        'white-space:nowrap;-webkit-tap-highlight-color:transparent', '屏蔽');
-      btn.className = 'xv-tag-block-btn';
-      btn.dataset.xvTagSlug = slug;
-      btn.title = '一键屏蔽这个标签';
-      btn.addEventListener('click', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        toggleTagBlock(slug, name);
-      });
-      li.appendChild(btn);
-      paintTagBlockBtn(btn, blockedSet.has(slug));
     });
   }
   /* 标签批量网络翻译：离线词典外的未知新标签攒一批(40个)一次请求，
@@ -5418,13 +5359,23 @@
   // 且分页中途列表变动会让某页出现重复条目、实际条数少于报的总数）。
   // 所以：失败页重试一次；扫完还不够就多翻几页；再探一下另一排序的总数，
   // 对方更多或自己没扫满时把对方缺的条目按 id 补齐，保证两个排序看到同一批。
-  function scanViaJson(base, onProgress, sort, onPhase) {
+  function scanViaJson(base, onProgress, sort, onPhase, resume) {
     sort = sort === 'best' ? 'best' : 'new';
     var otherSort = sort === 'best' ? 'new' : 'best';
 
     function fetchSort(which, firstText) {
       var videos = [];
       var seen = new Set();
+      var resumeHere = (which === sort && resume &&
+        resume.base === base && resume.nextPage > 0) ? resume : null;
+      if (resumeHere) {
+        resumeHere.videos.forEach(function (v) {
+          if (v && v.id != null && !seen.has(String(v.id))) {
+            seen.add(String(v.id));
+            videos.push(v);
+          }
+        });
+      }
       var stats = { raw: 0, duplicates: 0, invalid: 0, failedPages: 0, failedPageNums: [], lastError: null };
       function addPage(list) {
         var added = 0;
@@ -5432,8 +5383,8 @@
           stats.raw++;
           var v = entryToVideo(entry);
           if (!v) { stats.invalid++; return; }
-          if (seen.has(v.id)) { stats.duplicates++; return; }
-          seen.add(v.id); videos.push(v); added++;
+          if (seen.has(String(v.id))) { stats.duplicates++; return; }
+          seen.add(String(v.id)); videos.push(v); added++;
         });
         return added;
       }
@@ -5455,32 +5406,57 @@
           throw e;
         });
       }
-      var first = firstText != null
-        ? Promise.resolve().then(function () {
-            var d;
-            try { d = JSON.parse(firstText); } catch (e) { d = null; }
-            if (!d || !Array.isArray(d.videos)) throw new Error('not-json');
-            return d;
-          })
-        : getPage(0, 3);
+      var first = resumeHere
+        ? Promise.resolve(null)
+        : (firstText != null
+          ? Promise.resolve().then(function () {
+              var d;
+              try { d = JSON.parse(firstText); } catch (e) { d = null; }
+              if (!d || !Array.isArray(d.videos)) throw new Error('not-json');
+              return d;
+            })
+          : getPage(0, 3));
       return first.then(function (data) {
-        addPage(data.videos);
-        var total = data.nb_videos || videos.length;
-        var perPage = data.nb_per_page || data.videos.length || 0;
-        var pages = perPage > 0 ? Math.ceil(total / perPage) : 1;
-        if (which === sort) onProgress(videos.length, total);
+        var total, pages, startPage;
+        if (resumeHere) {
+          total = resumeHere.total || videos.length;
+          pages = resumeHere.pages || 1;
+          startPage = resumeHere.nextPage;
+        } else {
+          addPage(data.videos);
+          total = data.nb_videos || videos.length;
+          var perPage = data.nb_per_page || data.videos.length || 0;
+          pages = perPage > 0 ? Math.ceil(total / perPage) : 1;
+          startPage = 1;
+        }
+        if (which === sort) {
+          onProgress(videos.length, total);
+          // 第一页扫完就存断点，中途关掉也能接着扫
+          saveScanPartial(sort, {
+            base: base, total: total, pages: pages,
+            nextPage: startPage, videos: videos
+          });
+        }
         var chain = Promise.resolve();
         var fetchPage = function (p) {
           return function () {
             return getPage(p, 3).then(function (d) {
               addPage(d.videos);
-              if (which === sort) onProgress(videos.length, total);
+              if (which === sort) {
+                onProgress(videos.length, total);
+                saveScanPartial(sort, {
+                  base: base, total: total, pages: pages,
+                  nextPage: p + 1, videos: videos
+                });
+              }
             }).catch(function () {
               stats.failedPages++; stats.failedPageNums.push(p + 1);
             }).then(function () { return sleep(450); });
           };
         };
-        for (var p = 1; p < pages && p < 500; p++) chain = chain.then(fetchPage(p));
+        for (var p = startPage; p < pages && p < 500; p++) {
+          chain = chain.then(fetchPage(p));
+        }
         // 还没扫满报的总数：多翻几页（分页边界/列表变动时下一页可能补上）
         var extra = pages;
         var tryExtra = function () {
@@ -5552,18 +5528,29 @@
   function safeThumbUrl(thumb, base) {
     try { return new URL(thumb, base).href; } catch (e) { return ''; }
   }
-  function scanViaHtml(onProgress) {
+  function scanViaHtml(onProgress, resume) {
     var videos = [];
     var seen = new Set();
     var visited = new Set();
     var nextUrl = location.href.split('#')[0];
+    if (resume && resume.htmlNext && resume.videos.length) {
+      resume.videos.forEach(function (v) {
+        if (v && v.id != null && !seen.has(String(v.id))) {
+          seen.add(String(v.id));
+          videos.push(v);
+        }
+      });
+      nextUrl = resume.htmlNext;
+      onProgress(videos.length, null);
+    }
 
     function step() {
       if (!nextUrl || visited.has(nextUrl) || visited.size >= 200) {
         return Promise.resolve({ videos: videos, total: videos.length });
       }
       visited.add(nextUrl);
-      var isFirst = visited.size === 1;
+      // 续扫时第一站是上次的下一页地址，要真的去抓，不能拿当前页顶
+      var isFirst = visited.size === 1 && !(resume && resume.htmlNext);
       var getHtml = isFirst
         ? Promise.resolve(document.documentElement.outerHTML)
         : fetchText(nextUrl);
@@ -5577,8 +5564,8 @@
         links.forEach(function (a) {
           var href = a.getAttribute('href') || '';
           var id = videoIdFromHref(href);
-          if (!id || seen.has(id)) return;
-          seen.add(id);
+          if (!id || seen.has(String(id))) return;
+          seen.add(String(id));
           var img = a.querySelector('img');
           var block = a.closest ? a.closest('.thumb-block') : null;
           var durEl = block ? block.querySelector('.duration') : null;
@@ -5600,6 +5587,11 @@
         nextUrl = (added > 0 && nextHref)
           ? new URL(nextHref, nextUrl).href
           : null;
+        if (nextUrl) {
+          saveScanPartial(authorSort(), {
+            htmlNext: nextUrl, total: 0, videos: videos
+          });
+        }
         return sleep(300).then(step);
       }).catch(function () {
         return { videos: videos, total: videos.length };
@@ -5608,6 +5600,40 @@
     return step();
   }
 
+  /* ---- 批量扫描断点续扫 ----
+   * 扫描中途关掉页面/切走，进度存在本地：下次打开作者页点下载，
+   * 从上次扫到的那一页接着扫，不从头来。扫完或手动重新扫描就清掉。
+   * 断点超过 24 小时作废（作者可能更新了，旧列表不全）。
+   */
+  function scanPartialKey(sort) {
+    return 'xvdl_scan_partial_' +
+      (author ? author.slug.toLowerCase() : '') + '_' + sort;
+  }
+  function loadScanPartial(sort) {
+    try {
+      var c = JSON.parse(localStorage.getItem(scanPartialKey(sort)) || 'null');
+      if (c && Array.isArray(c.videos) && c.videos.length &&
+          c.t && Date.now() - c.t < 24 * 60 * 60 * 1000) {
+        return c;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function saveScanPartial(sort, data) {
+    try {
+      localStorage.setItem(scanPartialKey(sort), JSON.stringify({
+        t: Date.now(), sort: sort, base: data.base || '',
+        total: data.total || 0, pages: data.pages || 0,
+        nextPage: data.nextPage || 0, htmlNext: data.htmlNext || '',
+        videos: data.videos
+      }));
+    } catch (e) {
+      // 配额满就放弃断点，不影响本次扫描
+    }
+  }
+  function clearScanPartial(sort) {
+    try { localStorage.removeItem(scanPartialKey(sort)); } catch (e) {}
+  }
   function scanCacheKey(sort) {
     return 'xvdl_scan_' + (author ? author.slug.toLowerCase() : '') + '_' + sort;
   }
@@ -5674,6 +5700,8 @@
 
   function scanAuthor(force) {
     var sort = authorSort();
+    if (force) clearScanPartial(sort);
+    var resume = force ? null : loadScanPartial(sort);
     if (!force) {
       var cached = loadScanCache(sort);
       if (cached) {
@@ -5688,7 +5716,9 @@
     }
     state = 'scanning';
     mainBtn.textContent = '正在数视频…';
-    var status = line('正在翻作者的全部视频，请稍等…');
+    var status = line(resume
+      ? '接着上次扫描（已扫 ' + resume.videos.length + ' 个），请稍等…'
+      : '正在翻作者的全部视频，请稍等…');
     showPanel([line('下载作者全部视频', true), status]);
 
     var onProgress = function (found, total) {
@@ -5706,8 +5736,9 @@
 
     var lastErr = null;
     var attempt = function (i) {
-      if (i >= bases.length) return scanViaHtml(onProgress);
-      return scanViaJson(bases[i], onProgress, sort, onPhase)
+      if (i >= bases.length) return scanViaHtml(onProgress, resume);
+      return scanViaJson(bases[i], onProgress, sort, onPhase,
+        i === 0 ? resume : null)
         .then(function (result) {
           // 这个 base 扫出 0 个不算成功，试下一个 base 再说
           if (!result.videos.length && i + 1 < bases.length) {
@@ -5724,6 +5755,7 @@
     attempt(0).then(function (result) {
       if (result.videos.length && !(result.stats && result.stats.failedPages)) {
         saveScanCache(sort, result);
+        clearScanPartial(sort); // 扫完了，断点不用留
       }
       if (!result.videos.length) {
         var cached2 = loadScanCache(sort, true);
@@ -6092,11 +6124,14 @@
       if (kindOf[v.id] === 'dup') meta.push('重复');
       if (videoDone(v, doneSet)) meta.push('已下过');
       else if (author && isPendingAuthor(author.slug, author.slug)) meta.push('待下');
-      if (meta.length) {
-        textBox.appendChild(el('div', 'font-size:12px;color:#8fa3bf;margin-top:2px', meta.join(' · ')));
-      }
+      var metaEl = el('div', 'font-size:12px;color:#8fa3bf;margin-top:2px',
+        meta.join(' · '));
+      textBox.appendChild(metaEl);
       row.appendChild(textBox);
-      rowById[v.id] = { row: row, box: box, video: v };
+      rowById[v.id] = {
+        row: row, box: box, video: v, metaEl: metaEl,
+        metaBase: meta.join(' · ')
+      };
       list.appendChild(row);
     });
     list.dataset.xvList = '1';
@@ -6122,6 +6157,8 @@
     function refresh() {
       var kw = search.value.trim().toLowerCase();
       var totalMin = 0;
+      var unknownDur = 0;
+      var q = qualityChoice();
       allVideos.forEach(function (v) {
         var r = rowById[v.id];
         r.box.checked = selected.has(v.id);
@@ -6130,22 +6167,26 @@
         r.row.style.borderColor = isSel ? '#2b7fff' : 'rgba(255,255,255,.06)';
         r.row.style.background = isSel
           ? 'rgba(43,127,255,.16)' : 'rgba(148,184,255,.07)';
-        if (selected.has(v.id)) totalMin += durationMinutes(v.duration);
+        // 每卡预估大小：时长 × 当前清晰度码率，换清晰度马上变
+        var mins = durationMinutes(v.duration);
+        var est = estimateSizeText(mins, q);
+        r.metaEl.textContent = r.metaBase +
+          (est ? (r.metaBase ? ' · ' : '') + est : '');
+        if (selected.has(v.id)) {
+          totalMin += mins;
+          if (!(mins > 0)) unknownDur++;
+        }
       });
       var durText = '';
       if (totalMin >= 60) durText = '，总时长约 ' + (totalMin / 60).toFixed(1) + ' 小时';
       else if (totalMin > 0) durText = '，总时长约 ' + Math.round(totalMin) + ' 分钟';
       var sizeText = '';
       if (totalMin > 0) {
-        // 按高清约 25MB/分钟、低清约 8MB/分钟估算
-        var fmtSize = function (mb) {
-          return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB'
-            : Math.round(mb) + ' MB';
-        };
-        var q = qualityChoice();
-        var perMin = q === '720' ? 15 : (q === 'low' ? 8 : 25);
-        var qLabel = q === '720' ? '720p' : (q === 'low' ? '低清' : '高清');
-        sizeText = '；' + qLabel + '约 ' + fmtSize(totalMin * perMin);
+        sizeText = '；' + qualityLabel(q) + '预估 ' +
+          estimateSizeText(totalMin, q).replace(/^约 /, '');
+      }
+      if (unknownDur > 0) {
+        sizeText += '（另有 ' + unknownDur + ' 个没时长，没算进去）';
       }
       countLine.textContent = '已选 ' + selected.size + ' / ' + allVideos.length +
         ' 个' + durText + sizeText;
@@ -6755,9 +6796,27 @@
   function onMainClick() {
     if (isVideoPage) {
       if (panel.style.display === 'flex') { hidePanel(); return; }
+      var singleEst = line('');
+      var updateSingleEst = function () {
+        var durEl = document.querySelector('.duration');
+        var videoEl = document.querySelector('video');
+        var mins = durationMinutes(durEl ? durEl.textContent : '');
+        if (!(mins > 0) && videoEl && isFinite(videoEl.duration) &&
+            videoEl.duration > 0) {
+          mins = videoEl.duration / 60;
+        }
+        var q = qualityChoice();
+        var est = estimateSizeText(mins, q);
+        singleEst.textContent = est
+          ? qualityLabel(q) + '预估 ' + est + '（按时长估，实际会有出入）'
+          : '';
+        singleEst.style.display = est ? '' : 'none';
+      };
+      updateSingleEst();
       showPanel([
         line('下载这个视频', true),
-        qualityRow(null),
+        qualityRow(updateSingleEst),
+        singleEst,
         btnRow([
           mkBtn('转到随播', BTN_RED, function () {
             var pageAuthor = currentPageAuthor();
@@ -6792,11 +6851,14 @@
   safe(restoreScrollPosition, 'restoreScroll');
   safe(setupPlayer, 'setupPlayer');
   safe(setupInfiniteScroll, 'infiniteScroll');
-  safe(setupTagBlocking, 'tagBlocking');
   safe(translateVideoPage, 'translatePage');
   safe(translateTagsPage, 'translateTags');
-  safe(setupTagsPageBlockButtons, 'tagsBlockBtns');
-  setTimeout(function () { safe(checkFavoriteUpdates, 'favUpdates'); }, 4000);
+  safe(setupTagsPageLayout, 'tagsLayout');
+  setTimeout(function () {
+    safe(function () { checkFavoriteUpdates(false); }, 'favUpdates');
+  }, 4000);
+  // 正在看某个收藏作者的主页：他的更新提醒算看过了
+  if (author) safe(function () { clearFavUpdate(author.slug); }, 'favClear');
   // 兜底复查：按钮被冲掉补回来；站内跳转（不刷新换页面）时重判
   // 页面类型并重建按钮；封面控件缺了就补处理一遍。
   var lastPath = location.pathname + location.search;
@@ -6818,7 +6880,6 @@
     safe(function () { if (batchMode) exitBatchMode(); }, 'exitBatch');
     safe(stopPreview, 'stopPreview');
     redEidCache = null; // RED 名单是上一页的，站内跳转清空重读
-    tagsRefreshSig = '';
     tagsTranslateSig = '';
     extrasLastRun = 0;
     // 站内跳转后无限滚动的下一页地址还是旧页的，不重置就会抓回旧内容；
@@ -6831,10 +6892,9 @@
     infiniteVisited = new Set();
     safe(buildUI, 'buildUI');
     safe(setupInfiniteScroll, 'infiniteScroll');
-    safe(setupTagBlocking, 'tagBlocking');
-    safe(translateVideoPage, 'translatePage');
+      safe(translateVideoPage, 'translatePage');
     safe(translateTagsPage, 'translateTags');
-    safe(setupTagsPageBlockButtons, 'tagsBlockBtns');
+    safe(setupTagsPageLayout, 'tagsLayout');
     safe(setupPlayer, 'setupPlayer');
     scheduleApplyBlocking();
   }
