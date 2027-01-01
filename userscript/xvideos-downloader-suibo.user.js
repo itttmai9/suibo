@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.63
+// @version      3.9.64
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -563,7 +563,7 @@
     '3d': ['3d_hentai', '3d_animation'],
     chinese: ['china'],
     orgasm: ['orgasms', 'female_orgasm'],
-    housewife: ['wife', 'hot_wife']
+    housewife: ['hot_wife']
   };
   function normCategory(x) {
     var n = String(x || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -995,10 +995,11 @@
       // 卡片文字缓存：链接没变就不重新读整卡文字（textContent 很贵，
       // 以前每次全页重扫每张卡都读好几遍）。网站原地换链接会失效重读。
       var cachedCard = cardTextCache.get(block);
-      var text, authorSlug, authorName, videoTitle;
+      var text, authorSlug, authorName, videoTitle, classifyText;
       if (cachedCard && cachedCard.href === videoUrl) {
         text = cachedCard.text; authorSlug = cachedCard.authorSlug;
         authorName = cachedCard.authorName; videoTitle = cachedCard.videoTitle;
+        classifyText = cachedCard.classifyText || text;
       } else {
         var img = block.querySelector('img');
         var authorLink = findAuthorLink(block);
@@ -1013,8 +1014,12 @@
         authorSlug = authorSlugOf(authorLink);
         authorName = authorLink ? (authorLink.textContent || '').trim() : '';
         videoTitle = (link.getAttribute('title') || link.textContent || '').trim();
+        // 标题判定只看标题+链接+作者：整卡文字含封面条/译文/时长清晰度，
+        // 拿它判 AI/动漫/老年会误伤（译文里出现动画、作者名带词等）
+        classifyText = [videoTitle, videoUrl, authorName].join(' ');
         cardTextCache.set(block, { href: videoUrl, text: text,
-          authorSlug: authorSlug, authorName: authorName, videoTitle: videoTitle });
+          authorSlug: authorSlug, authorName: authorName, videoTitle: videoTitle,
+          classifyText: classifyText });
       }
       // 作者页卡片常没有作者链接：拿当前页作者兜底，
       // 待下/收藏/屏蔽入口在作者页才齐全
@@ -1052,7 +1057,7 @@
       }, 'downloadedBadge');
       safe(function () { highlightKeyword(block, videoTitle); }, 'highlight');
       safe(function () { markNewBadge(block, parseAgeDays(block, text)); }, 'newBadge');
-      var kind = classifyVideo(text);
+      var kind = classifyVideo(classifyText || text);
       if (authorKeyHit(blockedAuthorKeys, authorSlug, authorName)) kind = 'author';
       // RED 识别（2027-01-01 实测搜索页 ?k=2d&top）：红框大卡是网站脚本
       // 后插的，静态 HTML 里没有 .is-premium；名单在页面数据
@@ -1065,8 +1070,11 @@
       else if (!isBlockedKind(kind) && !durationMatches(blockDurationMinutes(block, text))) kind = 'duration';
       else if (!isBlockedKind(kind) && settings.dedupe && videoTitle) {
         var titleKey = normalizeTitleKey(videoTitle, ''); // 只按标题：有的卡作者没解析出来，带作者的键对不上
-        if (seenTitles.has(titleKey)) kind = 'dup';
-        else seenTitles.add(titleKey);
+        // 短标题（空/Part 1 这类）不去重，不然同名短标题全被当重复藏掉
+        if (titleKey.length >= 12) {
+          if (seenTitles.has(titleKey)) kind = 'dup';
+          else seenTitles.add(titleKey);
+        }
       }
       if (!isBlockedKind(kind) && settings.onlyHD && parseQuality(block, text) < 720) kind = 'quality';
       if (!isBlockedKind(kind) && settings.viewsFilter !== 'all') {
@@ -1090,7 +1098,8 @@
         var vcats = catCacheNow[vid];
         if (vcats) {
           delete block.dataset.xvCatPending;
-          if (vcats.some(function (c) { return blockedCats.has(c); })) kind = 'category';
+          var hitCat = vcats.filter(function (c) { return blockedCats.has(c); })[0];
+          if (hitCat) { kind = 'category'; block.dataset.xvHitCat = hitCat; }
           else if (settings.blockCensored &&
               isCensoredText(vcats.join(' '))) kind = 'censored';
         } else {
@@ -1119,6 +1128,7 @@
           id: videoIdFromHref(videoUrl),
           title: videoTitle,
           kind: kind,
+          detail: kind === 'category' ? (block.dataset.xvHitCat || '') : '',
           url: pageUrl
           });
         }
@@ -1276,9 +1286,20 @@
     var header = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px');
     header.appendChild(el('span', 'font-size:20px;font-weight:700;letter-spacing:.2px', '屏蔽设置'));
     header.appendChild(mkBtn(backLabel, BTN + ';padding:7px 14px;font-size:13px;flex:none', goBack));
+    var reasonCount = {};
+    lastBlockedList.forEach(function (v) {
+      var rk = (KIND_LABELS[v.kind] || v.kind || '其他') +
+        (v.detail ? '：' + v.detail : '');
+      reasonCount[rk] = (reasonCount[rk] || 0) + 1;
+    });
+    var reasonTop = Object.keys(reasonCount)
+      .sort(function (a, b) { return reasonCount[b] - reasonCount[a]; })
+      .slice(0, 5)
+      .map(function (k) { return k + ' ' + reasonCount[k]; }).join('、');
     var countLine = el('div', 'color:#8fa3bf;font-size:13px;margin:4px 0 14px',
       '本页已屏蔽 ' + hiddenOnPage + ' 个视频、' + hiddenAdsOnPage + ' 处广告' +
-      (popupsBlocked ? '，拦弹窗 ' + popupsBlocked + ' 次' : ''));
+      (popupsBlocked ? '，拦弹窗 ' + popupsBlocked + ' 次' : '') +
+      (reasonTop ? '。主要原因：' + reasonTop : ''));
 
     // 开关做成胶囊小格子，点一下切换，蓝色是开（菜单蓝色布局，封面条不动）
     function chip(label, key) {
@@ -1546,7 +1567,7 @@
             'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
           var link = el('a', 'color:#fff;text-decoration:none;flex:1;min-width:0;' +
             'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px',
-            (v.title || v.url) + (v.kind ? '（' + (KIND_LABELS[v.kind] || v.kind) + '）' : ''));
+            (v.title || v.url) + (v.kind ? '（' + (KIND_LABELS[v.kind] || v.kind) + (v.detail ? '：' + v.detail : '') + '）' : ''));
           link.href = v.url;
           row.appendChild(link);
           if (opts.onDownload) {
