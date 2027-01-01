@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.46
+// @version      3.9.47
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -194,7 +194,7 @@
     return e;
   }
 
-  var BTN = 'border:0;border-radius:999px;padding:10px 14px;background:#1e2a3f;' +
+  var BTN = 'border:0;border-radius:999px;padding:10px 14px;background:rgba(148,184,255,.14);' +
     'color:#fff;font-size:14px;cursor:pointer;text-align:center;-webkit-tap-highlight-color:transparent';
   var BTN_RED = BTN + ';background:#2b7fff;font-weight:700';
 
@@ -213,9 +213,9 @@
     wrap.id = 'xv-dl-wrap';
 
     panel = el('div', 'display:none;position:relative;flex-direction:column;width:min(430px,calc(100vw - 24px));box-sizing:border-box;' +
-      'background:rgba(11,18,32,.97) !important;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
-      'border:1px solid rgba(255,255,255,.09);border-radius:24px;' +
-      'padding:18px;color:#f2f6fc;box-shadow:0 16px 44px rgba(0,0,0,.6);font-size:14px;line-height:1.55');
+      'background:rgba(15,23,38,.72) !important;backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);' +
+      'border:1px solid rgba(255,255,255,.14);border-radius:32px;' +
+      'padding:20px;color:#f2f6fc;box-shadow:0 24px 64px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.10);font-size:14px;line-height:1.55');
     wrap.appendChild(panel);
 
     blockBtn = el('button', 'border:1px solid rgba(120,170,255,.4);border-radius:999px;padding:7px 12px;' +
@@ -1022,14 +1022,14 @@
     }
 
     var customInput = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:10px;background:#141e30;color:#fff;padding:10px 12px;' +
+      'border-radius:16px;background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;' +
       'font-size:14px;outline:none;margin-top:6px');
     customInput.type = 'text';
     customInput.placeholder = '自定义屏蔽词，逗号分开，如：cosplay, vr';
     customInput.value = s.custom.join(', ');
 
     var onlyInput = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:10px;background:#141e30;color:#fff;padding:10px 12px;' +
+      'border-radius:16px;background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;' +
       'font-size:14px;outline:none;margin-top:6px');
     onlyInput.type = 'text';
     onlyInput.placeholder = '只看这些词，逗号分开';
@@ -1061,7 +1061,7 @@
       var b = mkBtn(label,
         'border:0;border-radius:999px;padding:8px 4px;font-size:13px;cursor:pointer;' +
         '-webkit-tap-highlight-color:transparent;color:#fff;' +
-        (on ? 'background:#2b7fff;font-weight:700' : 'background:#1e2a3f'),
+        (on ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
         function () {
           s[key] = !s[key];
           saveBlockSettings(s);
@@ -1094,7 +1094,7 @@
         var b = mkBtn(item[1],
           'border:0;border-radius:999px;padding:8px 4px;font-size:13px;cursor:pointer;flex:1;' +
           '-webkit-tap-highlight-color:transparent;color:#fff;' +
-          (active ? 'background:#2b7fff;font-weight:700' : 'background:#1e2a3f'),
+          (active ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
           function () {
             s.durationFilter = item[0];
             saveBlockSettings(s);
@@ -1112,7 +1112,7 @@
         row.appendChild(mkBtn(item[1],
           'border:0;border-radius:999px;padding:8px 4px;font-size:13px;cursor:pointer;flex:1;' +
           '-webkit-tap-highlight-color:transparent;color:#fff;' +
-          (active ? 'background:#2b7fff;font-weight:700' : 'background:#1e2a3f'),
+          (active ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
           function () { onPick(item[0]); }));
       });
       return row;
@@ -1140,15 +1140,15 @@
     browseRow.appendChild(chip('无限滚动', 'infiniteScroll'));
     browseRow.appendChild(mkBtn('随机看一个',
       'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;color:#fff;' +
-      '-webkit-tap-highlight-color:transparent;background:#1e2a3f', randomVideo));
+      '-webkit-tap-highlight-color:transparent;background:rgba(148,184,255,.14)', randomVideo));
     browseRow.appendChild(mkBtn('批量屏蔽作者',
       'border:0;border-radius:10px;padding:9px 2px;font-size:13px;cursor:pointer;color:#fff;' +
-      '-webkit-tap-highlight-color:transparent;background:#1e2a3f', enterBatchMode));
+      '-webkit-tap-highlight-color:transparent;background:rgba(148,184,255,.14)', enterBatchMode));
 
     // 可折叠分组
     function section(title, bodyNodes, openDefault) {
-      var wrap = el('div', 'margin-top:12px;background:#101a2c;' +
-        'border:1px solid rgba(255,255,255,.06);border-radius:18px;padding:4px 14px 14px');
+      var wrap = el('div', 'margin-top:12px;background:rgba(148,184,255,.07);' +
+        'border:1px solid rgba(255,255,255,.09);border-radius:24px;padding:6px 16px 16px');
       var body = el('div', 'padding-top:8px');
       body.style.display = openDefault ? 'block' : 'none';
       bodyNodes.forEach(function (n) { body.appendChild(n); });
@@ -1196,7 +1196,7 @@
     var authors = blockedAuthors();
     if (authors.length) {
       var authorList = el('div', 'max-height:190px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
-        'border:1px solid rgba(120,170,255,.18);border-radius:10px;padding:2px 10px;margin-bottom:8px');
+        'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-bottom:8px');
       authors.forEach(function (a) {
         var row = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
           'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
@@ -1214,8 +1214,8 @@
       authorNodes.push(line('还没有屏蔽的作者。点视频封面左上角的「屏蔽作者」就能加进来。'));
     }
     var manualInput = el('input', 'flex:1;min-width:0;box-sizing:border-box;' +
-      'border:1px solid rgba(255,255,255,.10);border-radius:10px;' +
-      'background:#141e30;color:#fff;padding:10px 12px;font-size:14px;outline:none');
+      'border:1px solid rgba(255,255,255,.10);border-radius:18px;' +
+      'background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;font-size:14px;outline:none');
     manualInput.type = 'text';
     manualInput.placeholder = '手动输入作者名';
     var manualRow = el('div', 'display:flex;gap:8px');
@@ -1235,7 +1235,7 @@
     authorNodes.push(favHead);
     if (favs.length) {
       var favList = el('div', 'max-height:150px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
-        'border:1px solid rgba(120,170,255,.18);border-radius:10px;padding:2px 10px;margin-top:8px');
+        'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-top:8px');
       favs.forEach(function (a) {
         var row = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
           'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
@@ -1260,7 +1260,7 @@
     var pendings = pendingAuthors();
     if (pendings.length) {
       var pendingList = el('div', 'max-height:190px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
-        'border:1px solid rgba(120,170,255,.18);border-radius:10px;padding:2px 10px;margin-bottom:8px');
+        'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-bottom:8px');
       pendings.forEach(function (a) {
         var row = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
           'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
@@ -1288,8 +1288,8 @@
       }
       if (opts.searchable) {
         var searchInput = el('input', 'width:100%;box-sizing:border-box;margin-bottom:8px;' +
-          'border:1px solid rgba(255,255,255,.10);border-radius:10px;' +
-          'background:#141e30;color:#fff;padding:10px 12px;font-size:14px;outline:none');
+          'border:1px solid rgba(255,255,255,.10);border-radius:18px;' +
+          'background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;font-size:14px;outline:none');
         searchInput.type = 'text';
         searchInput.placeholder = '搜索标题';
         nodes.push(searchInput);
@@ -1312,7 +1312,7 @@
       }
       function buildRows(items) {
         var wrap = el('div', 'max-height:220px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
-          'border:1px solid rgba(120,170,255,.18);border-radius:10px;padding:2px 10px');
+          'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px');
         if (!items.length) wrap.appendChild(line('没有符合的'));
         items.slice(0, 200).forEach(function (v) {
           var row = el('div', 'display:flex;align-items:center;gap:8px;' +
@@ -1377,8 +1377,8 @@
       reader.readAsText(file);
     });
     var pasteInput = el('textarea', 'width:100%;box-sizing:border-box;min-height:56px;margin-top:8px;' +
-      'border:1px solid rgba(255,255,255,.10);border-radius:10px;' +
-      'background:#141e30;color:#fff;padding:10px 12px;font-size:13px;outline:none');
+      'border:1px solid rgba(255,255,255,.10);border-radius:18px;' +
+      'background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;font-size:13px;outline:none');
     pasteInput.placeholder = '或者把导出的设置粘贴到这里，再点「粘贴导入」';
 
 
@@ -1392,7 +1392,7 @@
       return mkBtn(item[1],
         'border:0;border-radius:999px;padding:8px 4px;font-size:13px;cursor:pointer;' +
         '-webkit-tap-highlight-color:transparent;color:#fff;' +
-        (on ? 'background:#2b7fff;font-weight:700' : 'background:#1e2a3f'),
+        (on ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
         function () {
           var list = (s.categories || []).slice();
           var idx = list.indexOf(slug);
@@ -1414,7 +1414,7 @@
     var extraWrap = el('div', 'margin-top:8px');
     var extraGrid = el('div', 'display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;margin-top:6px');
     var extraSearch = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:10px;background:#141e30;color:#fff;padding:9px 12px;' +
+      'border-radius:16px;background:rgba(148,184,255,.10);color:#fff;padding:9px 12px;' +
       'font-size:14px;outline:none;margin-top:6px;display:none');
     extraSearch.type = 'text';
     extraSearch.placeholder = '搜分类，如：按摩 / cosplay';
@@ -1525,8 +1525,8 @@
       catNodes.push(line('还没有屏蔽的标签/分类。点上面的分类，或在下面输入英文名添加。'));
     }
     var customCatInput = el('input', 'flex:1;min-width:0;box-sizing:border-box;' +
-      'border:1px solid rgba(255,255,255,.10);border-radius:10px;' +
-      'background:#141e30;color:#fff;padding:10px 12px;' +
+      'border:1px solid rgba(255,255,255,.10);border-radius:18px;' +
+      'background:rgba(148,184,255,.10);color:#fff;padding:10px 12px;' +
       'font-size:14px;outline:none');
     customCatInput.type = 'text';
     customCatInput.placeholder = '加新的标签/分类英文名，逗号分开';
@@ -1591,7 +1591,7 @@
       settingsTab = 'block';
     }
     var tabRow = el('div', 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px;' +
-      'background:#141e30;border:1px solid rgba(255,255,255,.07);' +
+      'background:rgba(148,184,255,.10);border:1px solid rgba(255,255,255,.07);' +
       'border-radius:999px;padding:4px;margin-bottom:4px');
     tabDefs.forEach(function (d) {
       var active = settingsTab === d[0];
@@ -4373,7 +4373,7 @@
     batchBar.appendChild(el('span', 'flex:1;font-size:15px',
       '已选 ' + batchSelected.size + ' 个作者'));
     var cancel = el('button', 'border:0;border-radius:999px;padding:10px 16px;' +
-      'background:#1e2a3f;color:#fff;cursor:pointer', '取消');
+      'background:rgba(148,184,255,.14);color:#fff;cursor:pointer', '取消');
     cancel.addEventListener('click', exitBatchMode);
     var confirm = el('button', 'border:0;border-radius:999px;padding:10px 16px;' +
       'background:#2b7fff;color:#fff;font-weight:700;cursor:pointer', '屏蔽所选');
@@ -4404,7 +4404,9 @@
     }
     var bar = el('div', 'position:absolute;left:0;right:0;bottom:0;z-index:30;' +
       'display:flex;align-items:stretch;' +
-      'background:rgba(9,14,24,.94);padding:2px 0');
+      'background:linear-gradient(180deg,rgba(5,10,20,0),rgba(5,10,20,.42) 38%,rgba(5,10,20,.58));' +
+      'backdrop-filter:blur(10px) saturate(140%);-webkit-backdrop-filter:blur(10px) saturate(140%);' +
+      'border-top:1px solid rgba(255,255,255,.10);padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.85)');
     bar.className = 'xv-cover-bar';
     // A 式：图标在上、小字在下，一行六格（用户 2027-01-02 选定）
     var item = function (icon, label, fn) {
@@ -5059,7 +5061,7 @@
     })]));
     // 搜索框
     var search = el('input', 'width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:10px;background:#141e30;color:#fff;padding:8px 12px;' +
+      'border-radius:16px;background:rgba(148,184,255,.10);color:#fff;padding:8px 12px;' +
       'font-size:14px;outline:none;margin-bottom:6px');
     search.type = 'search';
     search.placeholder = '搜标题…';
@@ -5087,7 +5089,7 @@
     // 按编号选一段
     var rangeRow = el('div', 'display:flex;align-items:center;gap:6px;margin-top:8px;font-size:13px');
     var numCss = 'width:64px;box-sizing:border-box;border:1px solid rgba(255,255,255,.10);' +
-      'border-radius:8px;background:#141e30;color:#fff;padding:8px;font-size:14px;outline:none';
+      'border-radius:8px;background:rgba(148,184,255,.10);color:#fff;padding:8px;font-size:14px;outline:none';
     var fromInput = el('input', numCss); fromInput.type = 'number'; fromInput.placeholder = '从第';
     fromInput.min = '1'; fromInput.max = String(allVideos.length);
     var toInput = el('input', numCss); toInput.type = 'number'; toInput.placeholder = '到第';
@@ -5146,20 +5148,20 @@
     var rowById = {};
     allVideos.forEach(function (v, i) {
       var row = el('label', 'display:flex;flex-direction:column;gap:6px;padding:8px;' +
-        'border:1.5px solid rgba(255,255,255,.06);border-radius:18px;cursor:pointer;' +
-        'background:#111b2d;min-width:0;' +
+        'border:1.5px solid rgba(255,255,255,.09);border-radius:24px;cursor:pointer;' +
+        'background:rgba(148,184,255,.08);min-width:0;' +
         'content-visibility:auto;contain-intrinsic-size:auto 190px');
       var coverWrap = el('div', 'position:relative;width:100%');
       if (v.thumb) {
         var img = el('img', 'width:100%;aspect-ratio:16/9;object-fit:cover;' +
-          'border-radius:12px;display:block;background:#26334d');
+          'border-radius:12px;display:block;background:rgba(148,184,255,.16)');
         img.src = v.thumb;
         img.loading = 'lazy';
         img.alt = '';
         coverWrap.appendChild(img);
       } else {
         coverWrap.appendChild(el('div', 'width:100%;aspect-ratio:16/9;' +
-          'border-radius:12px;background:#26334d'));
+          'border-radius:12px;background:rgba(148,184,255,.16)'));
       }
       coverWrap.appendChild(el('span', 'position:absolute;left:6px;top:6px;' +
         'background:rgba(0,0,0,.62);color:#fff;font-size:11px;border-radius:999px;' +
@@ -5312,8 +5314,8 @@
     // 「更多」是覆盖式抽屉：绝对定位盖在面板下部，展开不挤列表、不溢出
     var moreBox = el('div', 'display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;' +
       'max-height:72%;overflow-y:auto;-webkit-overflow-scrolling:touch;box-sizing:border-box;' +
-      'background:rgba(13,21,36,.98);border-top:1px solid rgba(255,255,255,.08);' +
-      'border-radius:20px 20px 0 0;padding:14px;box-shadow:0 -12px 32px rgba(0,0,0,.55)');
+      'background:rgba(15,23,38,.78);border-top:1px solid rgba(255,255,255,.08);' +
+      'border-radius:32px 32px 0 0;padding:16px;box-shadow:0 -16px 48px rgba(0,0,0,.5);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%)');
     moreBox.dataset.xvDrawer = '1';
     var moreBtn;
     function setMore(open) {
