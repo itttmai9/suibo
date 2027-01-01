@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.52
+// @version      3.9.53
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -1839,6 +1839,12 @@
 
   function hideAsAd(elm) {
     if (elm.dataset.xvAdHidden) return;
+    // 相关视频容器带 with-ad 类名，整块藏会把相关视频全没了：
+    // 装着真视频卡片的容器不整藏，只藏里面单个广告卡
+    if (!elm.classList.contains('thumb-block') &&
+        elm.querySelector && elm.querySelector('.thumb-block')) return;
+    if (elm.id === 'related-videos' || elm.id === 'related-playlists' ||
+        (elm.classList && elm.classList.contains('related-content'))) return;
     elm.dataset.xvAdHidden = '1';
     collapseAncestors(elm, 'xvAdHidden');
     hiddenAdsOnPage++;
@@ -2002,6 +2008,10 @@
     document.querySelectorAll(PLAYER_SELECTOR + ' [data-xv-ad-hidden]').forEach(function (elm) {
       delete elm.dataset.xvAdHidden;
     });
+    // 旧版误藏的相关视频容器放出来
+    document.querySelectorAll('#related-videos[data-xv-ad-hidden], #related-playlists[data-xv-ad-hidden], .related-content[data-xv-ad-hidden]').forEach(function (elm) {
+      delete elm.dataset.xvAdHidden;
+    });
     hiddenAdsOnPage = document.querySelectorAll('[data-xv-ad-hidden="1"]').length;
 
     // 1) 外站 iframe 基本都是广告（验证码之类的放行）
@@ -2018,6 +2028,7 @@
         if (elm.closest && elm.closest('#xv-dl-wrap')) return;
         if (inPlayer(elm)) return;
         if (elm.querySelector('video')) return;
+        if (elm.querySelector('.thumb-block')) return;
         var name = (elm.id || '') + ' ' + (typeof elm.className === 'string' ? elm.className : '');
         if (adToken.test(name)) hideAsAd(elm);
       });
