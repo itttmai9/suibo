@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.58
+// @version      3.9.60
 // @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -506,7 +506,7 @@
   var catCache = null;
   function loadCatCache() {
     if (catCache) return catCache;
-    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats3') || '{}'); }
+    try { catCache = JSON.parse(localStorage.getItem('xvdl_video_cats4') || '{}'); }
     catch (e) { catCache = {}; }
     if (!catCache || typeof catCache !== 'object' || Array.isArray(catCache)) catCache = {};
     return catCache;
@@ -522,12 +522,12 @@
     if (keys.length > 2000) {
       keys.slice(0, keys.length - 2000).forEach(function (k) { delete catCache[k]; });
     }
-    try { localStorage.setItem('xvdl_video_cats3', JSON.stringify(catCache)); }
+    try { localStorage.setItem('xvdl_video_cats4', JSON.stringify(catCache)); }
     catch (e) {
       // 存满了清掉一半再试，实在不行只用内存缓存
       var ks = Object.keys(catCache);
       ks.slice(0, Math.floor(ks.length / 2)).forEach(function (k) { delete catCache[k]; });
-      try { localStorage.setItem('xvdl_video_cats3', JSON.stringify(catCache)); } catch (e2) {}
+      try { localStorage.setItem('xvdl_video_cats4', JSON.stringify(catCache)); } catch (e2) {}
     }
   }
   function parseCategoriesFromHtml(html, complete) {
@@ -549,12 +549,9 @@
       return null; // 还没读到标签列表，继续读
     }
     var out = m[1].split(',').map(normCategory).filter(Boolean);
-    var k = text.match(/"keywords"\s*:\s*"([^"]*)"/);
-    if (k) {
-      k[1].split(',').map(normCategory).filter(Boolean).forEach(function (x) {
-        if (out.indexOf(x) === -1) out.push(x);
-      });
-    }
+    // keywords 只是标题拆词、不是真标签：以前也并进来判定，
+    // 屏蔽了上百个标签时标题里带任一词就被藏，主页几乎全没了。
+    // 只认 categories 字段 + video-tags-list 真标签。
     var tagRe = /href="\/tags\/([^"/?#]+)"/g, tm;
     while ((tm = tagRe.exec(tagSeg))) {
       var slug = '';
@@ -3405,6 +3402,7 @@
   var infinitePages = 0;
   var infiniteNext = '';
   var infiniteListenerOn = false;
+  var infiniteStopped = false; // 真到最后就别被原页链接复活重抓
   // 下一页地址：实测首页是 a.next-page，分类/语言页是 .pagination a.dir.next，
   // 两者都在；再兜底用分页条 current 的 data-page+1 找对应链接。
   // baseUrl 必须是被抓那页的地址，拿当前页地址解析相对链接会解回原页，
@@ -3415,6 +3413,30 @@
       '.pagination a.dir.next, .pagination a.next');
     if (a && a.getAttribute('href')) {
       return new URL(a.getAttribute('href'), base).href;
+    }
+    // 首页底部只有 Show more 按钮、分页链接被网站藏起/改掉时，
+    // 按当前地址推下一页：/ -> /1，/1 -> /2，搜索 ?p=1 -> ?p=2。
+    // 以前这里返回空，infiniteNext 被清掉后到底也不再加载，
+    // 只剩网站的 Show more 按钮摆在页底（已屏蔽上千时最明显）。
+    if (doc.querySelector('#load-more-button, .load-more-button, ' +
+        'button[class*="load-more"], a[class*="load-more"]')) {
+      try {
+        var bu = new URL(base);
+        var pm = bu.search.match(/([?&]p=)(\d+)/);
+        if (pm) {
+          bu.search = bu.search.replace(/([?&]p=)\d+/,
+            '$1' + (parseInt(pm[2], 10) + 1));
+          return bu.href;
+        }
+        var nm = bu.pathname.match(/^(.*\/)(\d+)\/?$/);
+        if (nm) { bu.pathname = nm[1] + (parseInt(nm[2], 10) + 1); return bu.href; }
+        if (bu.pathname === '/' || bu.pathname === '') {
+          if (bu.search) { bu.search += '&p=1'; return bu.href; }
+          bu.pathname = '/1'; return bu.href;
+        }
+        bu.pathname = bu.pathname.replace(/\/+$/, '') + '/1';
+        return bu.href;
+      } catch (e) {}
     }
     var cur = doc.querySelector('.pagination a.current[data-page]');
     if (cur) {
@@ -3441,6 +3463,7 @@
     } catch (e) { return false; }
   }
   function refreshInfiniteNext() {
+    if (infiniteStopped) { infiniteNext = ''; return ''; }
     if (!validNextUrl(infiniteNext)) {
       infiniteNext = nextPageUrl(document, location.href);
       if (!validNextUrl(infiniteNext)) infiniteNext = '';
@@ -3454,8 +3477,17 @@
   }
   var infiniteCheckTimer = null;
   function nearPageBottom() {
-    return window.innerHeight + window.scrollY >=
-      document.documentElement.scrollHeight - 800;
+    if (window.innerHeight + window.scrollY >=
+        document.documentElement.scrollHeight - 800) return true;
+    // 网站 Show more / 分页条已经露出来就是到底了：
+    // 页脚和悬浮按钮占高时，只按 scrollHeight 算会差一截不触发
+    var btn = document.querySelector(
+      '#load-more-button, .load-more-button, .pagination');
+    if (btn) {
+      var r = btn.getBoundingClientRect();
+      if (r.height > 0 && r.top < window.innerHeight + 800) return true;
+    }
+    return false;
   }
   function scheduleInfiniteCheck() {
     if (infiniteCheckTimer) return;
@@ -3471,11 +3503,20 @@
     if (isVideoPage || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
     if (Date.now() < suppressInfiniteUntil) return;
-    if (!nearPageBottom()) return;
+    // 屏蔽太多时整页只剩一两个可见、页面也不短（隐藏卡还占着
+    // 列表位置算高度时更明显）：可见不足 8 个就继续补下一页，
+    // 不然主页看着就一个视频。补到够了/连翻上限就停。
+    var visibleCards = 0;
+    document.querySelectorAll('.thumb-block').forEach(function (b) {
+      if (!b.hasAttribute('data-xv-blocked') &&
+          !b.hasAttribute('data-xv-ad-hidden')) visibleCards++;
+    });
+    if (!nearPageBottom() && visibleCards >= 8) return;
     if (!refreshInfiniteNext()) return;
     loadNextPage(0);
   }
   function setupInfiniteScroll() {
+    infiniteStopped = false;
     if (isVideoPage || isCategoryLikePage()) { infiniteNext = ''; return; }
     infiniteNext = nextPageUrl(document, location.href);
     if (!validNextUrl(infiniteNext)) infiniteNext = '';
@@ -3572,8 +3613,10 @@
   }
   function loadNextPage(autoChain) {
     autoChain = autoChain || 0;
-    if (isCategoryLikePage() || infiniteLoading || !infiniteNext ||
-        infinitePages >= 30) return;
+    // 以前最多加载 30 页就停：屏蔽多时（已屏蔽 1118 个约 29 页）
+    // 正好撞上上限，到底只剩 Show more 不再加载。改成不设页数上限，
+    // 靠连翻链上限和去重防失控。
+    if (isCategoryLikePage() || infiniteLoading || !infiniteNext) return;
     infiniteLoading = true;
     var url = infiniteNext;
     fetchText(url, true).then(function (html) {
@@ -3602,7 +3645,13 @@
         if (!id || existing.has(id)) return;
         existing.add(id);
         var imported = document.importNode(block, true);
-        container.appendChild(imported);
+        // Show more/分页条若在容器里，新卡片插到它前面，
+        // 别让按钮夹在列表中间挡着、看着像到底没加载
+        var tailBtn = container.querySelector(
+          ':scope > #load-more-button, :scope > .load-more-button, ' +
+          ':scope > .pagination');
+        if (tailBtn) container.insertBefore(imported, tailBtn);
+        else container.appendChild(imported);
         addedBlocks.push(imported);
         added++;
       });
@@ -3610,6 +3659,7 @@
         infinitePages++;
         infiniteNext = (following && following !== url &&
           validNextUrl(following)) ? following : '';
+        if (!infiniteNext) infiniteStopped = true;
         addedBlocks.forEach(function (b) { activateLazyImages(b); });
         applyBlocking();
         setTimeout(function () {
@@ -3624,14 +3674,22 @@
           '，新增 ' + added + ' 个' +
           (visibleNew < added ? '（屏蔽了 ' + (added - visibleNew) + ' 个）' : ''));
         // 以前行为：新增可见太少（大多被屏蔽）自动再翻一页补，
-        // 最多连翻 4 页；还贴着底部也继续补，不等用户再滚
-        if (infiniteNext && autoChain < 4 &&
+        // 最多连翻 12 页（屏蔽上百标签时一页可见没几个，4 页补不满一屏）；还贴着底部也继续补
+        if (infiniteNext && autoChain < 12 &&
             (visibleNew < 8 || nearPageBottom())) {
           setTimeout(function () { loadNextPage(autoChain + 1); }, 350);
         }
+      } else if (following && following !== url &&
+          validNextUrl(following) && autoChain < 8) {
+        // 整页都是已有的（首页排行变动、翻了上千张后重复页常见）：
+        // 以前直接清掉 infiniteNext 永久停住，到底只剩 Show more。
+        // 现在跳过这一页接着抓后面的，最多连跳 8 页防死循环。
+        infinitePages++;
+        infiniteNext = following;
+        setTimeout(function () { loadNextPage(autoChain + 1); }, 250);
       } else {
-        // 抓回来的全是已有的：说明下一页地址不对或已到最后，
-        // 不再假报成功，停在这里免得反复抓同一页
+        // 真没下一页了才停
+        infiniteStopped = true;
         infiniteNext = '';
         showToast('下一页没有新视频，已停止自动加载');
       }
