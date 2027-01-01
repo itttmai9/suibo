@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.72
+// @version      3.9.75
 // @description  批量/单个下载转随播；分类/作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -384,7 +384,7 @@
     try { rawNow = localStorage.getItem('xvdl_block'); } catch (e) {}
     if (blockSettingsCache && rawNow === blockSettingsRaw) return blockSettingsCache;
     var s = { ai: true, anime: true, ads: true, elderly: true, fat: true, ebony: true, watchedMark: true, downloadedMark: true, dedupe: true, translate: true,
-      onlyFav: false, hideDownloaded: true, durationFilter: 'all',
+      onlyFav: false, hideDownloaded: true, hidePending: false, durationFilter: 'all',
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
@@ -402,7 +402,7 @@
       if (typeof saved.ebony === 'boolean') s.ebony = saved.ebony;
       ['watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
        'playerMemory', 'resume', 'maxQuality',
-       'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+       'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
         if (typeof saved[key] === 'boolean') s[key] = saved[key];
       });
       if (typeof saved.durationFilter === 'string') s.durationFilter = saved.durationFilter;
@@ -1080,7 +1080,7 @@
       // 豁免只对分类/标签/筛选：待下作者没下过的、看过的视频不被
       // 这类 kind 隐藏；作者被明确屏蔽（哪怕挂着已看标/待下）、RED、
       // 自定义词、隐藏已下载仍隐藏，见 isExemptibleKind
-      var exemptShow = isWatchedNow || isPendingNow;
+      var exemptShow = isWatchedNow || (isPendingNow && !settings.hidePending);
       safe(function () {
         markWatchedBadge(block, settings.watchedMark && isWatchedNow);
       }, 'watchedBadge');
@@ -1148,12 +1148,17 @@
         }
       }
       if (isBlockedKind(kind) || exemptShow) delete block.dataset.xvCatPending;
+      if (exemptShow && isExemptibleKind(kind)) kind = null; // 已看只豁免分类筛选
+      // 待下作者是用户明确要下的：默认不被任何屏蔽/筛选/隐藏已下载藏掉
+      // （已下载的显示绿标、没下过的显示待下橙标），不然标记完视频就没了。
+      // 一键屏蔽待下开着时反过来：没下过的待下视频全藏（名单不动），
+      // 已下过的不再强豁免、回到普通规则（隐藏已下载照常）；点一键显示恢复。
+      if (settings.hidePending) {
+        if (isPendingNow) kind = 'pending';
+      } else if (isPendingAuthorNow) kind = null;
+      // 作者主页整页豁免、单条手动恢复优先于一键屏蔽待下
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
-      if (exemptShow && isExemptibleKind(kind)) kind = null; // 已看只豁免分类筛选
-      // 待下作者是用户明确要下的：不被任何屏蔽/筛选/隐藏已下载藏掉
-      // （已下载的显示绿标、没下过的显示待下橙标），不然标记完视频就没了
-      if (isPendingAuthorNow) kind = null;
       if (kind === 'only' || isBlockedKind(kind)) {
         block.dataset.xvBlocked = kind;
         collapseAncestors(block, 'xvBlocked');
@@ -1581,6 +1586,24 @@
     // 待下作者分组：名单可逐个取消，点名字进作者页
     var pendingNodes = [];
     var pendings = pendingAuthors();
+    // 一键显示/屏蔽待下：只切换显隐，不动待下名单
+    var pendingToggleRow = el('div', 'display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px');
+    [[false, '一键显示待下'], [true, '一键屏蔽待下']].forEach(function (item) {
+      var active = !!s.hidePending === item[0];
+      pendingToggleRow.appendChild(mkBtn(item[1],
+        'border:0;border-radius:999px;padding:9px 4px;font-size:14px;cursor:pointer;' +
+        '-webkit-tap-highlight-color:transparent;color:#fff;' +
+        (active ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
+        function () {
+          if (!!s.hidePending === item[0]) return;
+          s.hidePending = item[0];
+          saveBlockSettings(s);
+          applyBlocking();
+          showToast(item[0] ? '已屏蔽待下视频，名单还在' : '待下视频已显示');
+          openBlockSettingsRefresh(prevMode);
+        }));
+    });
+    pendingNodes.push(pendingToggleRow);
     if (pendings.length) {
       var pendingList = el('div', 'max-height:190px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
         'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-bottom:8px');
@@ -2548,7 +2571,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom, 500, '自定义词');
@@ -3467,7 +3490,7 @@
     ai: 'AI', anime: '动漫', elderly: '老年', fat: '肥胖', ebony: '黑人',
     author: '已屏蔽作者', category: '屏蔽分类', censored: '有码', custom: '自定义词', only: '只看模式',
     duration: '时长不符', dup: '重复', notfav: '非收藏作者',
-    quality: '非高清', views: '不够热门', old: '不是新视频', downloaded: '已下载'
+    quality: '非高清', views: '不够热门', old: '不是新视频', downloaded: '已下载', pending: '待下'
   };
   function unblockedIds() { return new Set(loadJsonList('xvdl_unblocked')); }
   function restoreBlockedVideo(id) {
@@ -3677,7 +3700,8 @@
   var infiniteLastUrl = ''; // 最近抓过的页地址，停住后靠它推下一页复活
   var infiniteLoadingSince = 0; // 加载开始时间，卡死超时自愈
   var infiniteWatchdogOn = false;
-  var infiniteCooldownUntil = 0; // 失败/真到末页后冷却，看门狗别无限重试
+  var infiniteCooldownUntil = 0;
+  var infiniteBottomArmed = true; // 滚到底只加载一页，离开底部才重新武装 // 失败/真到末页后冷却，看门狗别无限重试
   // 下一页地址：实测首页是 a.next-page，分类/语言页是 .pagination a.dir.next，
   // 两者都在；再兜底用分页条 current 的 data-page+1 找对应链接。
   // baseUrl 必须是被抓那页的地址，拿当前页地址解析相对链接会解回原页，
@@ -3853,9 +3877,10 @@
     var all = document.querySelectorAll('.thumb-block');
     for (var i = 0; i < all.length && n < limit; i++) {
       var b = all[i];
+      // 分类还没判完的卡也算可见：它就摆在屏幕上。以前不算，
+      // 判定慢时明明满屏视频却以为不足20，无休止补页（用户报）
       if (!b.hasAttribute('data-xv-blocked') &&
-          !b.hasAttribute('data-xv-ad-hidden') &&
-          !b.hasAttribute('data-xv-cat-pending')) n++;
+          !b.hasAttribute('data-xv-ad-hidden')) n++;
     }
     return n;
   }
@@ -3878,6 +3903,13 @@
     // 分类还没判完的卡不算数：它们随时可能被藏。
     var settledVisible = settledVisibleCount(20);
     if (settledVisible >= 20 && !fromUserScroll) return;
+    if (!nearPageBottom()) infiniteBottomArmed = true;
+    if (settledVisible >= 20 && fromUserScroll && nearPageBottom()) {
+      // 到底只加载一页：插入新卡/锚点校正都会再触发滚动事件，
+      // 以前每次都当用户滚到底，无休止翻页。离开底部才再武装。
+      if (!infiniteBottomArmed) return;
+      infiniteBottomArmed = false;
+    }
     if (!nearPageBottom() && settledVisible >= 20) {
       // 还没到底但离底部不远：先把下一页抓回来放着（只抓不插），
       // 真滚到底时直接插入，不用现等网络
@@ -3896,16 +3928,10 @@
       infiniteLoadingSince = 0;
     }
     if (!refreshInfiniteNext()) return;
-    if (infiniteChain >= 20 && !infiniteLoading) {
-      if (!infiniteCheckTimer) {
-        infiniteCheckTimer = setTimeout(function () {
-          infiniteCheckTimer = null;
-          infiniteChain = 0;
-          checkInfiniteScroll();
-        }, 1500);
-      }
-      return;
-    }
+    // 自动连翻上限 8 页就停：以前看门狗每 1.5 秒把计数清零，
+    // 屏蔽重时可见一直不足 20，就无休止抓页（用户报）。
+    // 停下后只有用户真下滑/触摸滑动才恢复额度（见滚动监听）。
+    if (infiniteChain >= 8 && !infiniteLoading) return;
     loadNextPage();
   }
   function setupInfiniteScroll() {
@@ -3921,10 +3947,31 @@
     if (!infiniteListenerOn) {
       infiniteListenerOn = true;
       var lastScrollCheck = 0;
+      var lastScrollY = 0;
+      // 只有真往下滑（位置真的变大）才恢复连翻额度：插入新卡/
+      // 布局变化触发的 scroll 事件位置没变，以前也清零计数，
+      // 自动连翻永远到不了上限
+      var noteUserScroll = function () {
+        var y = window.scrollY || 0;
+        if (y > lastScrollY + 50) {
+          infiniteChain = 0;
+          infiniteCooldownUntil = 0;
+        }
+        lastScrollY = y;
+      };
+      // 页面太短滑不动时，手指滑动本身也算用户想继续看
+      ['touchmove', 'wheel'].forEach(function (ev) {
+        window.addEventListener(ev, function () {
+          if (infiniteChain >= 8) {
+            infiniteChain = 0;
+            infiniteCooldownUntil = 0;
+            scheduleInfiniteCheck();
+          }
+        }, { passive: true });
+      });
       window.addEventListener('scroll', function () {
         if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
-        infiniteChain = 0; // 用户真滚动了，连翻额度重新算
-        infiniteCooldownUntil = 0;
+        noteUserScroll();
         // 滚动事件一秒几十次、卡片上千张时每次全扫很卡，节流到 100ms
         var nowS = Date.now();
         if (nowS - lastScrollCheck < 100) return;
@@ -3933,8 +3980,7 @@
       }, { passive: true });
       document.addEventListener('scroll', function () {
         if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
-        infiniteChain = 0;
-        infiniteCooldownUntil = 0;
+        noteUserScroll();
         var nowS2 = Date.now();
         if (nowS2 - lastScrollCheck < 100) return;
         lastScrollCheck = nowS2;
@@ -4051,7 +4097,7 @@
     // 靠连翻链上限（模块级 infiniteChain）和 visited 去重防失控。
     if (isCategoryLikePage() || infiniteLoading || !infiniteNext) return;
     if (!blockSettings().infiniteScroll) return;
-    if (infiniteChain >= 20) return; // 连翻上限，用户滚动后重置
+    if (infiniteChain >= 8) return; // 自动连翻上限 8 页，用户真下滑后重置
     if (infiniteVisited.has(infiniteNext)) {
       // 已抓过就往后推一页接着抓，别永久停住
       var skip = deriveNextFromUrl(infiniteNext);
@@ -4161,7 +4207,7 @@
           prefetchInfiniteNext();
         }
         // 可见满 20 就停，不连翻；用户滚到底会再触发一页
-        if (infiniteNext && infiniteChain < 20 && settledTotal < 20) {
+        if (infiniteNext && infiniteChain < 8 && settledTotal < 20) {
           setTimeout(function () {
             if (gen === infiniteGeneration) loadNextPage();
           }, 50);
@@ -4171,7 +4217,7 @@
           !infiniteVisited.has(following) && validNextUrl(following)) ||
           (following = deriveNextFromUrl(url),
            following && !infiniteVisited.has(following) &&
-           validNextUrl(following))) && infiniteChain < 20) {
+           validNextUrl(following))) && infiniteChain < 8) {
         // 整页都是已有的（首页排行变动、翻了上千张后重复页常见）：
         // 以前直接清掉 infiniteNext 永久停住，到底只剩 Show more。
         // 现在跳过这一页接着抓后面的，连跳也算进连翻计数防死循环。
