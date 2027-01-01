@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.75
-// @description  批量/单个下载转随播；分类/作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
+// @version      3.9.76
+// @description  批量/单个下载转随播；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
@@ -384,7 +384,7 @@
     try { rawNow = localStorage.getItem('xvdl_block'); } catch (e) {}
     if (blockSettingsCache && rawNow === blockSettingsRaw) return blockSettingsCache;
     var s = { ai: true, anime: true, ads: true, elderly: true, fat: true, ebony: true, watchedMark: true, downloadedMark: true, dedupe: true, translate: true,
-      onlyFav: false, hideDownloaded: true, hidePending: false, durationFilter: 'all',
+      onlyFav: false, hideDownloaded: true, hidePending: false, showHiddenAuthors: false, durationFilter: 'all',
       playerMemory: true, resume: true, maxQuality: true,
       infiniteScroll: true, onlyHD: false, onlyNew: false,
       viewsFilter: 'all', sortMode: 'default',
@@ -402,7 +402,7 @@
       if (typeof saved.ebony === 'boolean') s.ebony = saved.ebony;
       ['watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
        'playerMemory', 'resume', 'maxQuality',
-       'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+       'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'showHiddenAuthors', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
         if (typeof saved[key] === 'boolean') s[key] = saved[key];
       });
       if (typeof saved.durationFilter === 'string') s.durationFilter = saved.durationFilter;
@@ -1004,6 +1004,7 @@
     };
     var blockedAuthorKeys = authorKeysOf(blockedAuthors());
     var pendingAuthorKeys = authorKeysOf(pendingAuthors(), true);
+    var hiddenAuthorKeys = authorKeysOf(hiddenAuthors());
     var favAuthorKeys = settings.onlyFav ? authorKeysOf(favoriteAuthors()) : null;
     // 用户决定（2027-01-02）：选了的分类全屏蔽，自己点进该分类页/
     // 变性/男同分区页也屏蔽，不再豁免；只有作者主页豁免保留
@@ -1077,6 +1078,8 @@
       var isPendingAuthorNow =
         authorKeyHit(pendingAuthorKeys, authorSlug, authorName, true);
       var isPendingNow = !isDoneNow && isPendingAuthorNow;
+      var isHiddenAuthorNow =
+        authorKeyHit(hiddenAuthorKeys, authorSlug, authorName);
       // 豁免只对分类/标签/筛选：待下作者没下过的、看过的视频不被
       // 这类 kind 隐藏；作者被明确屏蔽（哪怕挂着已看标/待下）、RED、
       // 自定义词、隐藏已下载仍隐藏，见 isExemptibleKind
@@ -1126,6 +1129,7 @@
       if ((!isBlockedKind(kind) || isExemptibleKind(kind)) && settings.hideDownloaded && !author &&
           downloaded.has(videoIdFromHref(videoUrl))) kind = 'downloaded';
       if (!isBlockedKind(kind) && !author && !exemptShow &&
+          (settings.showHiddenAuthors || !isHiddenAuthorNow) &&
           (blockedCats.size || settings.blockCensored)) {
         var vid = videoIdFromHref(videoUrl);
         var vcats = catCacheNow[vid];
@@ -1156,6 +1160,10 @@
       if (settings.hidePending) {
         if (isPendingNow) kind = 'pending';
       } else if (isPendingAuthorNow) kind = null;
+      // 隐藏作者（不讨厌、只是主页不看）：和屏蔽作者分开名单，
+      // 默认主页/列表不显示，一键显示后露出来（名单不动）；
+      // 作者主页整页豁免、单条手动恢复优先，见下面两行
+      if (!settings.showHiddenAuthors && isHiddenAuthorNow) kind = 'hidden-author';
       // 作者主页整页豁免、单条手动恢复优先于一键屏蔽待下
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
@@ -1626,6 +1634,63 @@
       pendingNodes.push(line('还没有待下的作者。点封面条的「待下」，这个作者没下过的视频封面都会带待下标记，下过的自动去掉。'));
     }
 
+    // 隐藏作者分组：不讨厌、只是主页不看，和屏蔽作者分开
+    var hiddenNodes = [];
+    var hiddens = hiddenAuthors();
+    var hiddenToggleRow = el('div', 'display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px');
+    [[true, '一键显示隐藏作者'], [false, '一键隐藏作者']].forEach(function (item) {
+      var active = !!s.showHiddenAuthors === item[0];
+      hiddenToggleRow.appendChild(mkBtn(item[1],
+        'border:0;border-radius:999px;padding:9px 4px;font-size:14px;cursor:pointer;' +
+        '-webkit-tap-highlight-color:transparent;color:#fff;' +
+        (active ? 'background:#2b7fff;font-weight:700' : 'background:rgba(148,184,255,.14)'),
+        function () {
+          if (!!s.showHiddenAuthors === item[0]) return;
+          s.showHiddenAuthors = item[0];
+          saveBlockSettings(s);
+          applyBlocking();
+          showToast(item[0] ? '隐藏作者已显示，名单还在' : '隐藏作者已隐藏');
+          openBlockSettingsRefresh(prevMode);
+        }));
+    });
+    hiddenNodes.push(hiddenToggleRow);
+    if (pageAuthor) {
+      var hiddenNow = isHiddenAuthor(pageAuthor.slug, pageAuthor.name);
+      var hiddenAuthorRow = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px');
+      hiddenAuthorRow.appendChild(el('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+        '当前作者：' + pageAuthor.name));
+      hiddenAuthorRow.appendChild(mkBtn(hiddenNow ? '取消隐藏' : '隐藏这个作者',
+        BTN + ';flex:none;padding:8px 12px;' +
+        (hiddenNow ? '' : 'background:#2b7fff;font-weight:700'),
+        function () {
+          toggleHiddenAuthor(pageAuthor.slug, pageAuthor.name);
+          applyBlocking();
+          openBlockSettingsRefresh(prevMode);
+        }));
+      hiddenNodes.push(hiddenAuthorRow);
+    }
+    if (hiddens.length) {
+      var hiddenList = el('div', 'max-height:190px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
+        'border:1px solid rgba(120,170,255,.18);border-radius:18px;padding:2px 10px;margin-bottom:8px');
+      hiddens.forEach(function (a) {
+        var row = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
+          'padding:8px 0;border-bottom:1px solid rgba(120,170,255,.10)');
+        var nameLink = el('a', 'color:#9ecbff;text-decoration:none;overflow:hidden;' +
+          'text-overflow:ellipsis;white-space:nowrap', '隐藏 · ' + (a.name || a.slug));
+        nameLink.href = location.origin + '/channels/' + encodeURIComponent(a.slug || a.name);
+        row.appendChild(nameLink);
+        row.appendChild(mkBtn('取消隐藏', BTN + ';padding:6px 12px;font-size:13px;flex:none', function () {
+          toggleHiddenAuthor(a.slug, a.name);
+          applyBlocking();
+          openBlockSettingsRefresh(prevMode);
+        }));
+        hiddenList.appendChild(row);
+      });
+      hiddenNodes.push(hiddenList);
+    } else {
+      hiddenNodes.push(line('还没有隐藏的作者。点封面条的「隐藏」，这个作者主页就不显示了，作者主页还能进。'));
+    }
+
     function videoListNodes(list, opts) {
       var nodes = [];
       if (!list.length) {
@@ -1843,6 +1908,7 @@
       tabBody = [
     section('屏蔽作者（' + authors.length + ' 个）', authorNodes, false),
     section('待下作者（' + pendings.length + ' 个）', pendingNodes, false),
+    section('隐藏作者（' + hiddens.length + ' 个）', hiddenNodes, false),
     section('本页被屏蔽（' + lastBlockedList.length + ' 个）',
       videoListNodes(lastBlockedList, {
         emptyText: '这一页没有被屏蔽的视频。',
@@ -2362,6 +2428,9 @@
       saveJsonList('xvdl_pending_authors', pendingAuthors().filter(function (a) {
         return !pendingEntryMatches(a, slug, name);
       }));
+      saveJsonList('xvdl_hidden_authors', hiddenAuthors().filter(function (a) {
+        return !authorEntryMatches(a, slug, name);
+      }));
     } catch (e) {}
     return true;
   }
@@ -2489,6 +2558,7 @@
       blockedAuthors: blockedAuthors(),
       favoriteAuthors: favoriteAuthors(),
       pendingAuthors: pendingAuthors(),
+      hiddenAuthors: hiddenAuthors(),
       favoriteVideos: favoriteVideos()
     };
   }
@@ -2548,7 +2618,7 @@
         (data.settings != null && typeof data.settings !== 'object')) {
       throw new Error('bad-format');
     }
-    ['blockedAuthors', 'favoriteAuthors', 'pendingAuthors', 'favoriteVideos']
+    ['blockedAuthors', 'favoriteAuthors', 'pendingAuthors', 'hiddenAuthors', 'favoriteVideos']
       .forEach(function (key) {
         if (data[key] != null && !Array.isArray(data[key])) {
           throw new Error('bad-format');
@@ -2571,7 +2641,7 @@
     ['ai', 'anime', 'ads', 'elderly', 'fat', 'ebony', 'onlyMode',
      'watchedMark', 'downloadedMark', 'dedupe', 'translate', 'onlyFav',
      'playerMemory', 'resume', 'maxQuality',
-     'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
+     'infiniteScroll', 'onlyHD', 'onlyNew', 'hideDownloaded', 'hidePending', 'showHiddenAuthors', 'categoryBlock', 'blockRed', 'blockCensored', 'hidePromoBar', 'hideMenuExtras'].forEach(function (key) {
       if (typeof incoming[key] === 'boolean') current[key] = incoming[key];
     });
     var custom = cleanWordList(incoming.custom, 500, '自定义词');
@@ -2652,6 +2722,27 @@
         }
       });
       saveJsonList('xvdl_pending_authors', pendingMerged);
+    }
+    var hiddenIn = data.hiddenAuthors || incoming.hiddenAuthors;
+    if (Array.isArray(hiddenIn)) {
+      var hiddenMerged = hiddenAuthors();
+      var hiddenSeen = new Set(hiddenMerged.map(function (a) {
+        return normAuthor(a.slug) || normAuthor(a.name);
+      }));
+      hiddenIn.slice(0, 5000).forEach(function (a) {
+        var slug = '', name = '';
+        if (typeof a === 'string') { slug = normAuthor(a); name = a; }
+        else if (a && typeof a === 'object') {
+          slug = normAuthor(a.slug);
+          name = String(a.name || a.slug || '').trim().slice(0, 80);
+        }
+        var key = slug || normAuthor(name);
+        if (key && !hiddenSeen.has(key)) {
+          hiddenSeen.add(key);
+          hiddenMerged.push({ slug: slug, name: name || slug });
+        }
+      });
+      saveJsonList('xvdl_hidden_authors', hiddenMerged);
     }
     var authors = data.blockedAuthors || incoming.blockedAuthors;
     if (Array.isArray(authors)) {
@@ -2807,8 +2898,61 @@
     list.push({ slug: slug, name: name });
     saveJsonList('xvdl_pending_authors', list);
     // 标了待下就把作者屏蔽撤掉：以前两份名单同时挂着，
-    // 作者屏蔽优先，待下视频直接没了
+    // 作者屏蔽优先，待下视频直接没了；隐藏作者同理撤掉
     try { unblockAuthor(slug, name); } catch (e) {}
+    try {
+      saveJsonList('xvdl_hidden_authors', hiddenAuthors().filter(function (a) {
+        return !authorEntryMatches(a, slug, name);
+      }));
+    } catch (e) {}
+    return true;
+  }
+
+  /* ---- 隐藏作者：不讨厌、只是主页不看，和屏蔽作者分开名单 ---- */
+  function hiddenAuthors() {
+    var raw = loadJsonList('xvdl_hidden_authors');
+    var clean = [], dirty = false;
+    (Array.isArray(raw) ? raw : []).forEach(function (a) {
+      if (typeof a === 'string') a = { slug: a, name: a };
+      if (!a || typeof a !== 'object') { dirty = true; return; }
+      var slug = normAuthor(a.slug), name = String(a.name || a.slug || '').trim();
+      if (!slug && !name) { dirty = true; return; }
+      if (slug !== a.slug || name !== a.name) dirty = true;
+      clean.push({ slug: slug, name: name || slug });
+    });
+    if (dirty) saveJsonList('xvdl_hidden_authors', clean);
+    return clean;
+  }
+  function isHiddenAuthor(slug, name) {
+    if (!normAuthor(slug) && !normAuthor(name)) return false;
+    return hiddenAuthors().some(function (a) {
+      return authorEntryMatches(a, slug, name);
+    });
+  }
+  function toggleHiddenAuthor(slug, name) {
+    slug = normAuthor(slug);
+    name = String(name || slug).trim();
+    if (!slug && !name) return false;
+    var list = hiddenAuthors();
+    var exists = list.some(function (a) {
+      return authorEntryMatches(a, slug, name);
+    });
+    if (exists) {
+      list = list.filter(function (a) {
+        return !authorEntryMatches(a, slug, name);
+      });
+      saveJsonList('xvdl_hidden_authors', list);
+      return false;
+    }
+    list.push({ slug: slug, name: name });
+    saveJsonList('xvdl_hidden_authors', list);
+    // 后点的算数：隐藏了就撤掉屏蔽和待下，不然三份名单打架
+    try { unblockAuthor(slug, name); } catch (e) {}
+    try {
+      saveJsonList('xvdl_pending_authors', pendingAuthors().filter(function (a) {
+        return !pendingEntryMatches(a, slug, name);
+      }));
+    } catch (e) {}
     return true;
   }
 
@@ -3489,7 +3633,7 @@
   var KIND_LABELS = {
     ai: 'AI', anime: '动漫', elderly: '老年', fat: '肥胖', ebony: '黑人',
     author: '已屏蔽作者', category: '屏蔽分类', censored: '有码', custom: '自定义词', only: '只看模式',
-    duration: '时长不符', dup: '重复', notfav: '非收藏作者',
+    duration: '时长不符', dup: '重复', notfav: '非收藏作者', 'hidden-author': '隐藏作者',
     quality: '非高清', views: '不够热门', old: '不是新视频', downloaded: '已下载', pending: '待下'
   };
   function unblockedIds() { return new Set(loadJsonList('xvdl_unblocked')); }
@@ -5118,6 +5262,13 @@
           pend.style.color = nowPend ? '#fbbf24' : '#fff';
           pend.style.fontWeight = nowPend ? '700' : '';
         }
+        var hid = oldBar.querySelector('.xv-cover-hidden');
+        if (hid && hid._xvSet) {
+          var nowHid = isHiddenAuthor(slug, name);
+          hid._xvSet(nowHid ? '✓' : '◐', '隐藏');
+          hid.style.color = nowHid ? '#7db3ff' : '#fff';
+          hid.style.fontWeight = nowHid ? '700' : '';
+        }
         var favV = oldBar.querySelector('.xv-cover-fav-video');
         if (favV && favV._xvSet && videoUrl) {
           favV._xvSet(isFavoriteVideo(videoIdFromHref(videoUrl)) ? '♥' : '♡', '收藏');
@@ -5137,7 +5288,7 @@
       'padding:2px 0;text-shadow:0 1px 4px rgba(0,0,0,.95),0 0 8px rgba(0,0,0,.75)');
     bar.className = 'xv-cover-bar';
     bar.dataset.xvSig = sig;
-    // A 式：图标在上、小字在下，一行六格（用户 2027-01-02 选定）
+    // A 式：图标在上、小字在下，一行七格（隐藏作者加入后）
     var item = function (icon, label, fn, cls) {
       var b = el('button', 'flex:1;min-width:0;border:0;background:none;color:#fff;' +
         'display:flex;flex-direction:column;align-items:center;gap:1px;' +
@@ -5167,6 +5318,24 @@
           applyBlocking();
         }, '撤回');
       });
+      var hiddenBtn = item(isHiddenAuthor(slug, name) ? '✓' : '◐', '隐藏',
+        function (b) {
+          var nowHidden = toggleHiddenAuthor(slug, name);
+          b._xvSet(nowHidden ? '✓' : '◐', '隐藏');
+          b.style.color = nowHidden ? '#7db3ff' : '#fff';
+          b.style.fontWeight = nowHidden ? '700' : '';
+          showToast(nowHidden
+            ? '已隐藏作者 ' + (name || slug) + '，主页不看，作者主页还能进'
+            : '已取消隐藏 ' + (name || slug), nowHidden ? function () {
+              toggleHiddenAuthor(slug, name);
+              applyBlocking();
+            } : null, '撤回');
+          applyBlocking();
+        }, 'xv-cover-hidden');
+      if (isHiddenAuthor(slug, name)) {
+        hiddenBtn.style.color = '#7db3ff';
+        hiddenBtn.style.fontWeight = '700';
+      }
       item(isFavoriteAuthor(slug, name) ? '★' : '☆', '作者', function (b) {
         var nowFav = toggleFavoriteAuthor(slug, name);
         b._xvSet(nowFav ? '★' : '☆', '作者');
