@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.40
-// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载标记、收藏作者；设置导入导出
+// @version      3.9.41
+// @description  批量/单个下载转随播；分类标签作者屏蔽、RED/顶栏/菜单屏蔽；标签翻译一键屏蔽；封面预览、已下载/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
@@ -799,6 +799,11 @@
       if (a.slug) blockedAuthorKeys.add('s:' + normAuthor(a.slug));
       if (a.name) blockedAuthorKeys.add('n:' + normAuthor(a.name));
     });
+    var pendingAuthorKeys = new Set();
+    pendingAuthors().forEach(function (a) {
+      if (a.slug) pendingAuthorKeys.add('s:' + normAuthor(a.slug));
+      if (a.name) pendingAuthorKeys.add('n:' + normAuthor(a.name));
+    });
     var favAuthorKeys = null;
     if (settings.onlyFav) {
       favAuthorKeys = new Set();
@@ -844,6 +849,12 @@
         cardTextCache.set(block, { href: videoUrl, text: text,
           authorSlug: authorSlug, authorName: authorName, videoTitle: videoTitle });
       }
+      // 作者页卡片常没有作者链接：拿当前页作者兜底，
+      // 待下/收藏/屏蔽入口在作者页才齐全
+      if (!authorSlug && author) {
+        authorSlug = author.slug;
+        if (!authorName) authorName = author.slug;
+      }
       var pageUrl = normalizeVideoUrl(videoUrl);
       safe(function () {
         addCoverBar(block, authorSlug, authorName, pageUrl, videoTitle);
@@ -853,8 +864,15 @@
           settings.watchedMark && watched.has(videoIdFromHref(videoUrl)));
       }, 'watchedBadge');
       safe(function () {
-        markDownloadedBadge(block,
-          settings.downloadedMark && downloaded.has(videoIdFromHref(videoUrl)));
+        var vidNow = videoIdFromHref(videoUrl);
+        var isDoneNow = downloaded.has(vidNow);
+        markDownloadedBadge(block, settings.downloadedMark && isDoneNow);
+        // 待下：作者被标待下且这条还没下过才露；已下载标优先，
+        // 下过的不再显示待下（关了已下载开关也一样）
+        var isPendingNow = !isDoneNow && pendingAuthorKeys.size &&
+          ((authorSlug && pendingAuthorKeys.has('s:' + normAuthor(authorSlug))) ||
+           (authorName && pendingAuthorKeys.has('n:' + normAuthor(authorName))));
+        markPendingBadge(block, !!isPendingNow);
       }, 'downloadedBadge');
       safe(function () { translateTitle(block, videoTitle); }, 'translate');
       safe(function () { highlightKeyword(block, videoTitle); }, 'highlight');
@@ -1154,6 +1172,15 @@
       var authorRow = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px');
       authorRow.appendChild(el('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
         '当前作者：' + pageAuthor.name));
+      var pendingNow = isPendingAuthor(pageAuthor.slug, pageAuthor.name);
+      authorRow.appendChild(mkBtn(pendingNow ? '取消待下' : '标为待下',
+        BTN + ';flex:none;padding:8px 12px;' +
+        (pendingNow ? 'background:#f59e0b;color:#111;font-weight:700' : ''),
+        function () {
+          togglePendingAuthor(pageAuthor.slug, pageAuthor.name);
+          applyBlocking();
+          openBlockSettingsRefresh(prevMode);
+        }));
       authorRow.appendChild(mkBtn(blockedNow ? '取消屏蔽' : '屏蔽这个作者',
         BTN + ';flex:none;padding:8px 12px;' + (blockedNow ? '' : 'background:#e62117;font-weight:700'),
         function () {
@@ -1224,6 +1251,31 @@
       authorNodes.push(favList);
     } else {
       authorNodes.push(line('还没有收藏的作者。点封面右上角的「☆ 收藏作者」就能加进来。'));
+    }
+
+    // 待下作者分组：名单可逐个取消，点名字进作者页
+    var pendingNodes = [];
+    var pendings = pendingAuthors();
+    if (pendings.length) {
+      var pendingList = el('div', 'max-height:190px;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
+        'border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:2px 10px;margin-bottom:8px');
+      pendings.forEach(function (a) {
+        var row = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:10px;' +
+          'padding:8px 0;border-bottom:1px solid rgba(255,255,255,.08)');
+        var nameLink = el('a', 'color:#fbbf24;text-decoration:none;overflow:hidden;' +
+          'text-overflow:ellipsis;white-space:nowrap', '待下 · ' + (a.name || a.slug));
+        nameLink.href = location.origin + '/channels/' + encodeURIComponent(a.slug || a.name);
+        row.appendChild(nameLink);
+        row.appendChild(mkBtn('取消待下', BTN + ';padding:6px 12px;font-size:13px;flex:none', function () {
+          togglePendingAuthor(a.slug, a.name);
+          applyBlocking();
+          openBlockSettingsRefresh(prevMode);
+        }));
+        pendingList.appendChild(row);
+      });
+      pendingNodes.push(pendingList);
+    } else {
+      pendingNodes.push(line('还没有待下的作者。点封面条的「待下」，这个作者没下过的视频封面都会带待下标记，下过的自动去掉。'));
     }
 
     function videoListNodes(list, opts) {
@@ -1547,6 +1599,7 @@
       groupTitle('浏览'),
       browseRow,
       section('屏蔽作者（' + authors.length + ' 个）', authorNodes, false),
+      section('待下作者（' + pendings.length + ' 个）', pendingNodes, false),
       section('本页被屏蔽（' + lastBlockedList.length + ' 个）',
         videoListNodes(lastBlockedList, {
           emptyText: '这一页没有被屏蔽的视频。',
@@ -2176,6 +2229,7 @@
       block: blockSettings(),
       blockedAuthors: blockedAuthors(),
       favoriteAuthors: favoriteAuthors(),
+      pendingAuthors: pendingAuthors(),
       favoriteVideos: favoriteVideos()
     };
   }
@@ -2291,6 +2345,27 @@
       });
       saveJsonList('xvdl_fav_authors', favMerged);
     }
+    var pendingIn = data.pendingAuthors || incoming.pendingAuthors;
+    if (Array.isArray(pendingIn)) {
+      var pendingMerged = pendingAuthors();
+      var pendingSeen = new Set(pendingMerged.map(function (a) {
+        return normAuthor(a.slug) || normAuthor(a.name);
+      }));
+      pendingIn.slice(0, 5000).forEach(function (a) {
+        var slug = '', name = '';
+        if (typeof a === 'string') { slug = normAuthor(a); name = a; }
+        else if (a && typeof a === 'object') {
+          slug = normAuthor(a.slug);
+          name = String(a.name || a.slug || '').trim().slice(0, 80);
+        }
+        var key = slug || normAuthor(name);
+        if (key && !pendingSeen.has(key)) {
+          pendingSeen.add(key);
+          pendingMerged.push({ slug: slug, name: name || slug });
+        }
+      });
+      saveJsonList('xvdl_pending_authors', pendingMerged);
+    }
     var authors = data.blockedAuthors || incoming.blockedAuthors;
     if (Array.isArray(authors)) {
       var merged = blockedAuthors();
@@ -2394,6 +2469,37 @@
     }
     list.push({ slug: slug, name: name });
     saveJsonList('xvdl_fav_authors', list);
+    return true;
+  }
+
+  /* ---- 待下作者：标了之后该作者没下过的封面带「待下」标 ---- */
+  function pendingAuthors() { return loadJsonList('xvdl_pending_authors'); }
+  function isPendingAuthor(slug, name) {
+    var s = normAuthor(slug), n = normAuthor(name);
+    if (!s && !n) return false;
+    return pendingAuthors().some(function (a) {
+      return (s && normAuthor(a.slug) === s) || (n && normAuthor(a.name) === n);
+    });
+  }
+  function togglePendingAuthor(slug, name) {
+    slug = normAuthor(slug);
+    name = String(name || slug).trim();
+    if (!slug && !name) return false;
+    var list = pendingAuthors();
+    var exists = list.some(function (a) {
+      return (slug && normAuthor(a.slug) === slug) ||
+        (name && normAuthor(a.name) === normAuthor(name));
+    });
+    if (exists) {
+      list = list.filter(function (a) {
+        return !(slug && normAuthor(a.slug) === slug) &&
+          !(name && normAuthor(a.name) === normAuthor(name));
+      });
+      saveJsonList('xvdl_pending_authors', list);
+      return false;
+    }
+    list.push({ slug: slug, name: name });
+    saveJsonList('xvdl_pending_authors', list);
     return true;
   }
 
@@ -2556,6 +2662,25 @@
       badge.className = 'xv-downloaded-badge';
       host.appendChild(badge);
     } else if (!downloaded && badge) {
+      badge.remove();
+    }
+  }
+
+  /* ---- 待下标记（和已下载同一个位置，橙色；已下载优先不叠加） ---- */
+  function markPendingBadge(block, pending) {
+    var badge = block.querySelector('.xv-pending-badge');
+    if (pending && !badge) {
+      var host = block.querySelector('.thumb-inside, .thumb') || block;
+      if (window.getComputedStyle(host).position === 'static') {
+        host.style.position = 'relative';
+      }
+      badge = el('span', 'position:absolute;top:6px;left:6px;z-index:26;' +
+        'background:rgba(245,158,11,.95);color:#111;border-radius:999px;' +
+        'padding:2px 8px;font-size:11px;font-weight:700;pointer-events:none;' +
+        'white-space:nowrap', '待下');
+      badge.className = 'xv-pending-badge';
+      host.appendChild(badge);
+    } else if (!pending && badge) {
       badge.remove();
     }
   }
@@ -4255,7 +4380,7 @@
     };
     item('▶ 预览', function (b) { togglePreview(block, b); });
     if (slug) {
-      item('屏蔽作者', function () {
+      item('屏蔽', function () {
         blockAuthor(slug, name);
         applyBlocking();
         showToast('已屏蔽作者 ' + (name || slug), function () {
@@ -4269,6 +4394,21 @@
         showToast(nowFav ? '已收藏作者 ' + (name || slug) : '已取消收藏 ' + (name || slug));
         applyBlocking();
       });
+      var pendingBtn = item(isPendingAuthor(slug, name) ? '✓ 待下' : '待下',
+        function (b) {
+          var nowPending = togglePendingAuthor(slug, name);
+          b.textContent = nowPending ? '✓ 待下' : '待下';
+          b.style.color = nowPending ? '#fbbf24' : '#fff';
+          b.style.fontWeight = nowPending ? '700' : '';
+          showToast(nowPending
+            ? '已标待下 ' + (name || slug) + '，没下过的封面带标记'
+            : '已取消待下 ' + (name || slug));
+          applyBlocking();
+        });
+      if (isPendingAuthor(slug, name)) {
+        pendingBtn.style.color = '#fbbf24';
+        pendingBtn.style.fontWeight = '700';
+      }
     }
     if (videoUrl) {
       var vid = videoIdFromHref(videoUrl);
@@ -4989,6 +5129,7 @@
       if (kindOf[v.id] === 'duration') meta.push('时长不符');
       if (kindOf[v.id] === 'dup') meta.push('重复');
       if (videoDone(v, doneSet)) meta.push('已下过');
+      else if (author && isPendingAuthor(author.slug, author.slug)) meta.push('待下');
       if (meta.length) {
         textBox.appendChild(el('div', 'font-size:12px;color:#aaa;margin-top:2px', meta.join(' · ')));
       }
