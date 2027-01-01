@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.36
+// @version      3.9.37
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -3677,7 +3677,7 @@
   /* ---- 所有标签页一键屏蔽 ---- */
   // /tags 每个标签旁加「屏蔽」小按钮：点一下加入屏蔽（预设分类进
   // categories，其余标签进 customCategories，和屏蔽设置面板同一份
-  // 数据），标签变灰划线、按钮变红「已屏蔽」，再点一下取消。
+  // 数据），已屏蔽的标签整格隐藏不显示；取消屏蔽在屏蔽设置里。
   // 判定走视频页 categories+keywords 字段，所以标签也能判。
   function tagSlugOfLink(a) {
     var url;
@@ -3702,11 +3702,10 @@
     btn.style.background = blocked ? '#e62117' : 'rgba(255,255,255,.14)';
     btn.style.fontWeight = blocked ? '700' : '400';
     var li = btn.parentElement;
+    // 已屏蔽整格隐藏（不划线留着）；在屏蔽设置里取消后恢复显示
+    if (li) li.style.display = blocked ? 'none' : 'flex';
     var a = li ? li.querySelector('a[href*="/tags/"]') : null;
-    if (a) {
-      a.style.opacity = blocked ? '.45' : '';
-      a.style.textDecoration = blocked ? 'line-through' : '';
-    }
+    if (a) { a.style.opacity = ''; a.style.textDecoration = ''; }
   }
   function refreshTagsPageBlockButtons() {
     if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
@@ -3748,7 +3747,7 @@
     refreshTagsPageBlockButtons();
     showToast(blocked
       ? '已取消屏蔽标签「' + name + '」'
-      : '已屏蔽标签「' + name + '」，再点「已屏蔽」可取消');
+      : '已屏蔽标签「' + name + '」，已从列表隐藏，取消在屏蔽设置里');
   }
   // 只认标签列表 ul.tags-list 里的项：顶部字母索引是
   // .stripe 里的 /tags/a、/tags/09，不是标签，不能加按钮/翻译。
@@ -3782,7 +3781,7 @@
       var b = a.querySelector('b');
       var name = ((b && b.textContent) || slug).trim() || slug;
       var li = a.parentElement;
-      li.style.display = 'flex';
+      li.style.display = tagIsBlocked(slug, settings) ? 'none' : 'flex';
       li.style.alignItems = 'flex-start';
       li.style.gap = '4px';
       li.style.minWidth = '0';
