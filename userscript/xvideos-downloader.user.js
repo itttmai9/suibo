@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.22
+// @version      3.9.24
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -21,8 +21,11 @@
   // 同一页面只跑一份：随播内置脚本和用户自己导入的脚本同时开着时，
   // 两份会互相抢着改封面和屏蔽，表现就是时生效时不生效。
   try {
-    if (document.documentElement.dataset.xvdlLoaded) return;
-    document.documentElement.dataset.xvdlLoaded = '1';
+    var xvdlPrev = parseInt(document.documentElement.dataset.xvdlLoaded || '0', 10);
+    // 心跳每 2.5 秒刷新这个时间戳：还活着就别重复跑；上一份中途
+    // 出错死掉（心跳停了超过 6 秒）时允许重新注入恢复，不被守卫挡死。
+    if (xvdlPrev && Date.now() - xvdlPrev < 6000) return;
+    document.documentElement.dataset.xvdlLoaded = String(Date.now());
   } catch (e) {}
 
   /* ================= 通用小工具 ================= */
@@ -86,7 +89,7 @@
   var AUTHOR_PREFIX = /^\/(profiles|channels|amateur-channels|pornstar-channels|model-channels|pornstars|models|amateurs)\/([^/]+)/i;
   var RESERVED = ['new', 'best', 'tags', 'categories', 'channels', 'profiles', 'pornstars',
     'models', 'amateurs', 'verified-videos', 'search', 'account', 'upload', 'login',
-    'signup', 'favorite', 'c', 'lang', 'pornstar-channels', 'amateur-channels', 'model-channels'];
+    'signup', 'favorite', 'c', 'lang', 'gay', 'trans', 'red', 'premium', 'pornstar-channels', 'amateur-channels', 'model-channels'];
 
   function authorInfo() {
     var m = path.match(AUTHOR_PREFIX);
@@ -384,7 +387,26 @@
     if (/[^a-z]fat(ty|tie)?[^a-z]/.test(t)) return 'fat';
     for (i = 0; i < ebonyWords.length; i++) if (t.indexOf(ebonyWords[i]) !== -1) return 'ebony';
     if (/[^a-z]afro[^a-z]/.test(t)) return 'ebony';
-    var custom = blockSettings().custom;
+    var bs = blockSettings();
+    if (bs.categoryBlock) {
+      var selCats = (bs.categories || []).concat(bs.customCategories || [])
+        .map(normCategory);
+      // 取向分区不在 /c/ 分类里，标题里写了的先按词判，分类查询再补
+      var partitionWords = {
+        transsexual: ['shemale', 'transsexual', 'transgender', 'tranny',
+          'ladyboy', 'futanari', '变性', '跨性别'],
+        gay: ['homosexual', '男同', '同性恋', '基佬']
+      };
+      for (var pk in partitionWords) {
+        if (selCats.indexOf(pk) === -1) continue;
+        var words = partitionWords[pk];
+        for (i = 0; i < words.length; i++) {
+          if (t.indexOf(words[i]) !== -1) return 'category';
+        }
+      }
+      if (selCats.indexOf('gay') !== -1 && /[^a-z]gay[^a-z]/.test(t)) return 'category';
+    }
+    var custom = bs.custom;
     for (i = 0; i < custom.length; i++) {
       if (custom[i] && t.indexOf(String(custom[i]).toLowerCase()) !== -1) return 'custom';
     }
@@ -392,9 +414,12 @@
   }
 
 
-  // 网站分类（链接 /c/名字-编号，视频页内嵌 categories 字段用小写下划线名）
+  // 网站分类（链接 /c/名字-编号，视频页内嵌 categories 字段用小写下划线名；
+  // 2027-01-02 与首页菜单逐个核对：38 个 /c/ 分类与脚本一一对应，
+  // 「变性」/trans、「男同」/gay 是取向分区不在 /c/ 里，之前漏了所以屏蔽不了；
+  // 语言 /lang/*、标签 /tags/* 不是内容分类，靠自定义分类/自定义词覆盖）
   var SITE_CATEGORIES = [
-    ['arab','阿拉伯'],['mature','成熟'],['cuckold','出轨背叛'],['femdom','调教'],
+    ['arab','阿拉伯'],['transsexual','变性'],['gay','男同'],['mature','成熟'],['cuckold','出轨背叛'],['femdom','调教'],
     ['anal','肛交'],['brunette','褐发'],['black_woman','黑人'],['redhead','红发'],
     ['fucked_up_family','家庭乱搞'],['blonde','金发'],['big_cock','巨屌'],['big_tits','巨乳'],
     ['big_ass','巨臀'],['blowjob','口交'],['latina','拉丁裔'],['milf','辣妈'],
@@ -405,13 +430,29 @@
     ['interracial','异族'],['indian','印度'],['creampie','中出'],
     ['solo_and_masturbation','自慰'],['ai','AI'],['asmr','ASMR']
   ];
+  // 变性分区在视频页 categories 字段/标题里可能写作 shemale 等别名，统一归一
+  var CATEGORY_ALIASES = {
+    transsexual: ['shemale', 'transgender', 'trans', 'tranny', 'ladyboy', 'futanari'],
+    gay: ['homosexual', 'gay_porn']
+  };
   function normCategory(x) {
-    return String(x || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    var n = String(x || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (n === '变性' || n === '變性' || n === '跨性别' || n === '跨性別') return 'transsexual';
+    if (n === '男同' || n === '同性恋' || n === '同性戀') return 'gay';
+    for (var k in CATEGORY_ALIASES) {
+      if (CATEGORY_ALIASES[k].indexOf(n) !== -1) return k;
+    }
+    return n;
   }
   function blockedCategorySet(settings) {
     var set = new Set();
     (settings.categories || []).concat(settings.customCategories || [])
-      .forEach(function (c) { var n = normCategory(c); if (n) set.add(n); });
+      .forEach(function (c) {
+        var n = normCategory(c);
+        if (!n) return;
+        set.add(n);
+        (CATEGORY_ALIASES[n] || []).forEach(function (a) { set.add(a); });
+      });
     return set;
   }
   // 首页卡片本身不带分类（实测只有 id/eid/作者/标题），分类在视频页
@@ -652,6 +693,13 @@
     var blockedCats = settings.categoryBlock ? blockedCategorySet(settings) : new Set();
     var curCat = currentCategorySlug();
     if (curCat) blockedCats.delete(curCat);
+    // 自己点进取向分区（/trans、/gay）时不屏蔽该分区，和分类页一个规矩
+    [['trans', 'transsexual'], ['gay', 'gay']].forEach(function (pair) {
+      if (new RegExp('^/' + pair[0] + '(/|$)').test(location.pathname)) {
+        blockedCats.delete(pair[1]);
+        (CATEGORY_ALIASES[pair[1]] || []).forEach(function (a) { blockedCats.delete(a); });
+      }
+    });
     lastBlockedList = [];
     document.querySelectorAll('.xv-masonry').forEach(function (n) {
       n.classList.remove('xv-masonry');
@@ -729,6 +777,8 @@
           queueCategoryCheck(vid, pageUrl);
         }
       }
+      if (kind === 'category' && /^\/(trans|gay)(\/|$)/.test(location.pathname) &&
+          classifyVideo(text) === 'category') kind = null;
       if (unblocked.has(videoIdFromHref(videoUrl))) kind = null;
       if (author) kind = null;
       if (kind === 'only' || isBlockedKind(kind)) {
@@ -4502,7 +4552,7 @@
   setTimeout(function () { safe(checkFavoriteUpdates, 'favUpdates'); }, 4000);
   // 兜底复查：按钮被冲掉补回来；站内跳转（不刷新换页面）时重判
   // 页面类型并重建按钮；封面控件缺了就补处理一遍。
-  var lastPath = location.pathname;
+  var lastPath = location.pathname + location.search;
   function refreshPageState() {
     path = location.pathname.replace(/\/+$/, '') || '/';
     isVideoPage = /^\/video\.?[a-z0-9]+/i.test(path);
@@ -4532,9 +4582,10 @@
     else scheduleApplyBlocking();
   });
   setInterval(function () {
+    try { document.documentElement.dataset.xvdlLoaded = String(Date.now()); } catch (e) {}
     if (document.hidden) return;
-    if (location.pathname !== lastPath) {
-      lastPath = location.pathname;
+    if (location.pathname + location.search !== lastPath) {
+      lastPath = location.pathname + location.search;
       refreshPageState();
       return;
     }
