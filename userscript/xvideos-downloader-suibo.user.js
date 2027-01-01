@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.32
+// @version      3.9.33
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -830,6 +830,7 @@
     safe(applyPromoBar, 'promoBar');
     safe(applyMenuLinks, 'menuLinks');
     safe(refreshTagsPageBlockButtons, 'tagsBlockBtns');
+    safe(translateTagsPage, 'translateTags');
     var redPromoHidden = safe(applyRedPromo, 'redPromo') || 0;
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
@@ -2436,6 +2437,8 @@
           loadTranslateCache()[job.title] = translated;
           saveTranslateCache();
           job.apply(translated);
+        } else if (job.onFail) {
+          job.onFail();
         }
         pumpTranslateQueue();
       });
@@ -3245,7 +3248,17 @@
     'roblox':'Roblox','solo':'单人','squirting':'喷出','stockings':'丝袜','tattoo':'纹身',
     'teacher':'教师','teen':'少女','threesome':'三人','uniform':'制服','voyeur':'偷拍',
     'wife':'人妻','hotwife':'淫妻','arab':'阿拉伯','transsexual':'变性','gay':'男同',
-    'uncensored':'无码','censored':'有码','mosaic':'马赛克','madou':'麻豆'
+    'uncensored':'无码','censored':'有码','mosaic':'马赛克','madou':'麻豆',
+    '1-on-1':'一对一','adult-doll-fetish':'成人娃娃','airplane-position':'飞机式',
+    'amateur-porn':'业余','amateur-teen':'业余少女','amateur-xxx':'业余',
+    'amateurs':'业余','anal-3d':'3D肛交','anal-fuck':'肛交','anal-sex':'肛交',
+    'asian-teen':'亚洲少女','big-boobs':'巨乳','boobs':'乳房','boob':'乳房',
+    'pussy':'下体','cock':'阴茎','dick':'阴茎','sex':'性爱','porn':'色情',
+    'hardcore':'硬核','fetish':'恋物','foot':'足','feet':'足','panties':'内裤',
+    'thong':'丁字裤','bikini':'比基尼','swimsuit':'泳装','schoolgirl':'女学生',
+    'college':'大学','dorm':'宿舍','shower':'淋浴','bath':'洗澡','pool':'泳池',
+    'beach':'海滩','car':'车内','public':'公共场所','hidden-cam':'偷拍',
+    'spy':'偷拍','casting':'试镜','interview':'采访','reality':'真人秀'
   };
   function tagZhDict() {
     var dict = {};
@@ -3283,14 +3296,15 @@
     btn.setAttribute('aria-pressed', blocked ? 'true' : 'false');
     btn.style.background = blocked ? '#e62117' : 'rgba(255,255,255,.14)';
     btn.style.fontWeight = blocked ? '700' : '400';
-    var a = btn.previousElementSibling;
-    if (a && a.tagName === 'A') {
+    var li = btn.parentElement;
+    var a = li ? li.querySelector('a[href*="/tags/"]') : null;
+    if (a) {
       a.style.opacity = blocked ? '.45' : '';
       a.style.textDecoration = blocked ? 'line-through' : '';
     }
   }
   function refreshTagsPageBlockButtons() {
-    if (!/^\/tags\/?$/.test(location.pathname)) return;
+    if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
     var settings = blockSettings();
     document.querySelectorAll('.xv-tag-block-btn').forEach(function (btn) {
       paintTagBlockBtn(btn, tagIsBlocked(btn.dataset.xvTagSlug, settings));
@@ -3331,22 +3345,50 @@
       ? '已取消屏蔽标签「' + name + '」'
       : '已屏蔽标签「' + name + '」，再点「已屏蔽」可取消');
   }
+  // 只认标签列表 ul.tags-list 里的项：顶部字母索引是
+  // .stripe 里的 /tags/a、/tags/09，不是标签，不能加按钮/翻译。
+  function tagsListLinks() {
+    return Array.prototype.slice.call(document.querySelectorAll(
+      'ul.tags-list > li > a[href*="/tags/"]'));
+  }
+  function isTagIndexSlug(slug) {
+    return /^[a-z]$/.test(slug) || slug === '09';
+  }
   function setupTagsPageBlockButtons() {
-    if (!/^\/tags\/?$/.test(location.pathname)) return;
+    if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
+    // 清掉旧版误加到字母索引/标题上的按钮
+    document.querySelectorAll('.xv-tag-block-btn').forEach(function (btn) {
+      if (!btn.closest || !btn.closest('ul.tags-list')) btn.remove();
+    });
     var settings = blockSettings();
-    document.querySelectorAll('a[href*="/tags/"]').forEach(function (a) {
+    tagsListLinks().forEach(function (a) {
       if (a.dataset.xvTagBlockBound) return;
-      if (a.closest && a.closest('#xv-dl-wrap')) return;
-      if (isMenuLink(a)) return;
       var slug = tagSlugOfLink(a);
-      if (!slug || !a.parentElement) return;
+      if (!slug || isTagIndexSlug(slug) || !a.parentElement) return;
       a.dataset.xvTagBlockBound = '1';
-      var node = a.firstChild;
-      while (node && node.nodeType !== 3) node = node.nextSibling;
-      var name = ((node && node.textContent) || slug).trim() || slug;
-      var btn = el('button', 'border:0;border-radius:999px;padding:2px 9px;' +
-        'margin-left:6px;color:#fff;font-size:12px;line-height:1.6;cursor:pointer;' +
-        'vertical-align:middle;-webkit-tap-highlight-color:transparent', '屏蔽');
+      var b = a.querySelector('b');
+      var name = ((b && b.textContent) || slug).trim() || slug;
+      // 一行排齐：标签名可缩略，数量和按钮不换行不被挤掉
+      var li = a.parentElement;
+      li.style.display = 'flex';
+      li.style.alignItems = 'center';
+      li.style.gap = '4px';
+      a.style.display = 'inline-flex';
+      a.style.alignItems = 'center';
+      a.style.gap = '4px';
+      a.style.flex = '1 1 auto';
+      a.style.minWidth = '0';
+      a.style.whiteSpace = 'nowrap';
+      if (b) {
+        b.style.overflow = 'hidden';
+        b.style.textOverflow = 'ellipsis';
+        b.style.whiteSpace = 'nowrap';
+      }
+      var badge = a.querySelector('.navbadge');
+      if (badge) badge.style.flex = 'none';
+      var btn = el('button', 'border:0;border-radius:999px;padding:1px 7px;' +
+        'color:#fff;font-size:11px;line-height:1.5;cursor:pointer;flex:none;' +
+        'white-space:nowrap;-webkit-tap-highlight-color:transparent', '屏蔽');
       btn.className = 'xv-tag-block-btn';
       btn.dataset.xvTagSlug = slug;
       btn.title = '一键屏蔽这个标签';
@@ -3355,59 +3397,85 @@
         e.stopPropagation();
         toggleTagBlock(slug, name);
       });
-      a.parentElement.insertBefore(btn, a.nextSibling);
+      li.appendChild(btn);
       paintTagBlockBtn(btn, tagIsBlocked(slug, settings));
     });
   }
   function translateTagsPage() {
-    if (!/^\/tags(\/|$)/.test(location.pathname)) return;
+    if (!/^\/tags(?:\/(?:[a-z]|09))?\/?$/i.test(location.pathname)) return;
     if (!blockSettings().translate) return;
     var dict = tagZhDict();
-    var links = Array.prototype.slice.call(
-      document.querySelectorAll('a[href*="/tags/"]'));
+    var links = tagsListLinks();
     function showZh(a, zh) {
       if (!zh || a.querySelector('.xv-tag-zh')) return;
-      var span = el('span', 'color:#9ecbff;font-size:13px;margin-left:6px;' +
-        'font-weight:400', '（' + zh + '）');
+      var b = a.querySelector('b');
+      var name = ((b && b.textContent) || '').trim();
+      if (zh.toLowerCase() === name.toLowerCase()) return;
+      var span = el('span', 'color:#9ecbff;font-size:12px;font-weight:400;' +
+        'white-space:nowrap;flex:none', '（' + zh + '）');
       span.className = 'xv-tag-zh';
-      a.appendChild(span);
+      var badge = a.querySelector('.navbadge');
+      if (badge) a.insertBefore(span, badge);
+      else a.appendChild(span);
     }
-    function tagNameOf(a) {
-      // 链接文字可能带数量徽标，只取第一个文本节点
-      var node = a.firstChild;
-      while (node && node.nodeType !== 3) node = node.nextSibling;
-      return ((node && node.textContent) || a.textContent || '').trim();
+    function rawSlug(a) {
+      var m = (a.getAttribute('href') || '').match(/\/tags\/([^/?#]+)/i);
+      if (!m) return '';
+      try { return decodeURIComponent(m[1]).toLowerCase(); }
+      catch (e) { return m[1].toLowerCase(); }
     }
     function translateOne(a) {
+      if (!blockSettings().translate) return;
       if (a.dataset.xvTagTranslated) return;
+      var slug = rawSlug(a);
+      if (!slug || isTagIndexSlug(slug) || !/[a-zA-Z]/.test(slug)) return;
+      // 词典/缓存立即显示，不等观察器和网络（旧版取 a 首个文本节点，
+      // 但标签名在 <b> 里、后面还带数量，词典永远对不上）
+      var zh = dict[slug] || dict[slug.replace(/-/g, '_')];
+      if (zh) { a.dataset.xvTagTranslated = '1'; showZh(a, zh); return; }
+      var cached = loadTranslateCache()['tag:' + slug];
+      if (cached) { a.dataset.xvTagTranslated = '1'; showZh(a, cached); return; }
+      var retryAt = Number(a.dataset.xvTagRetryAt || 0);
+      if (retryAt && Date.now() < retryAt) return;
       a.dataset.xvTagTranslated = '1';
-      var tag = tagNameOf(a);
-      if (!tag || !/[a-zA-Z]/.test(tag)) return;
-      var key = tag.toLowerCase();
-      if (dict[key]) { showZh(a, dict[key]); return; }
-      var cached = loadTranslateCache()['tag:' + key];
-      if (cached) { showZh(a, cached); return; }
       translateQueue.push({
-        title: tag.replace(/[-_]+/g, ' '),
+        title: slug.replace(/[-_]+/g, ' '),
         apply: function (translated) {
           if (!translated) return;
-          loadTranslateCache()['tag:' + key] = translated;
+          loadTranslateCache()['tag:' + slug] = translated;
           saveTranslateCache();
           showZh(a, translated);
+        },
+        onFail: function () {
+          delete a.dataset.xvTagTranslated;
+          a.dataset.xvTagRetryAt = String(Date.now() + 60000);
         }
       });
       pumpTranslateQueue();
     }
+    // 词典/缓存命中的全部立即显示；其余可见区附近再走翻译队列
+    links.forEach(function (a) {
+      var slug = rawSlug(a);
+      if (dict[slug] || dict[slug.replace(/-/g, '_')] ||
+          loadTranslateCache()['tag:' + slug]) translateOne(a);
+    });
     if (typeof IntersectionObserver === 'function') {
-      var observer = new IntersectionObserver(function (entries) {
-        entries.forEach(function (entry) {
-          if (entry.isIntersecting) {
-            observer.unobserve(entry.target);
-            translateOne(entry.target);
-          }
-        });
-      }, { rootMargin: '600px 0px' });
-      links.forEach(function (a) { observer.observe(a); });
+      if (!translateTagsPage._observer) {
+        translateTagsPage._observer = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) {
+              translateTagsPage._observer.unobserve(entry.target);
+              delete entry.target.dataset.xvTagObserved;
+              translateOne(entry.target);
+            }
+          });
+        }, { rootMargin: '600px 0px' });
+      }
+      links.forEach(function (a) {
+        if (a.dataset.xvTagTranslated || a.dataset.xvTagObserved) return;
+        a.dataset.xvTagObserved = '1';
+        translateTagsPage._observer.observe(a);
+      });
     } else {
       links.slice(0, 80).forEach(translateOne);
     }
