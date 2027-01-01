@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 一键下载
 // @namespace    local.xvideos.downloader
-// @version      3.9.25
+// @version      3.9.26
 // @description  作者主页自由勾选批量下载；单个视频一键下载；可开关屏蔽 AI、动漫、老年、肥胖和广告，可屏蔽作者，设置可导入导出
 // @author       Muse
 // @match        *://*.xvideos.com/*
@@ -1230,25 +1230,61 @@
     customCatInput.placeholder = '自定义分类英文名，逗号分开，如：bdsm, massage';
     customCatInput.value = (s.customCategories || []).join(', ');
     catNodes.push(customCatInput);
+    function syncCustomCats() {
+      var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
+      Object.keys(syncMap).forEach(function (slug) {
+        s[syncMap[slug]] = (s.categories || []).indexOf(slug) !== -1 ||
+          (s.customCategories || []).indexOf(slug) !== -1;
+      });
+    }
+    function catToast(msg) {
+      // 提示要在面板重建后弹，不然会被新面板盖住看不见
+      setTimeout(function () { showToast(msg); }, 60);
+    }
     catNodes.push(btnRow([
       mkBtn('保存自定义分类', BTN_RED, function () {
-        s.customCategories = Array.from(new Set(customCatInput.value.split(/[,，]/)
+        var before = (s.customCategories || []).slice();
+        var parsed = Array.from(new Set(customCatInput.value.split(/[,，]/)
           .map(normCategory).filter(Boolean)));
-        var syncMap = { ai: 'ai', bbw: 'fat', black_woman: 'ebony' };
-        Object.keys(syncMap).forEach(function (slug) {
-          s[syncMap[slug]] = (s.categories || []).indexOf(slug) !== -1 ||
-            s.customCategories.indexOf(slug) !== -1;
-        });
+        var picked = (s.categories || []).length;
+        // 输入框是空的：不是清空指令，不动已有的，也不影响上面选的分类
+        if (!parsed.length) {
+          catToast(before.length
+            ? '没改动：输入框是空的，自定义分类还是 ' + before.join(', ') +
+              '；上面选的 ' + picked + ' 个也在。要清掉点「清空自定义」'
+            : '没填自定义分类，上面选的 ' + picked + ' 个屏蔽分类不受影响');
+          return;
+        }
+        if (parsed.join(',') === before.join(',')) {
+          catToast('没改动：自定义分类还是 ' + before.join(', '));
+          return;
+        }
+        s.customCategories = parsed;
+        syncCustomCats();
         var okSave = saveBlockSettings(s);
         applyBlocking();
         openBlockSettingsRefresh(prevMode);
-        // 提示要在面板重建后弹，不然会被新面板盖住看不见
-        setTimeout(function () {
-          if (!okSave) showToast('保存失败：浏览器存储满了，清掉一些缓存再试');
-          else if (s.customCategories.length) {
-            showToast('已保存自定义分类：' + s.customCategories.join(', '));
-          } else showToast('自定义分类已清空');
-        }, 60);
+        catToast(okSave
+          ? '已保存自定义分类：' + parsed.join(', ') +
+            '（上面选的 ' + picked + ' 个也在）'
+          : '保存失败：浏览器存储满了，清掉一些缓存再试');
+      }),
+      mkBtn('清空自定义', BTN, function () {
+        var before = (s.customCategories || []).slice();
+        if (!before.length) {
+          catToast('本来就没有自定义分类，上面选的 ' +
+            (s.categories || []).length + ' 个不受影响');
+          return;
+        }
+        s.customCategories = [];
+        syncCustomCats();
+        var okSave = saveBlockSettings(s);
+        applyBlocking();
+        openBlockSettingsRefresh(prevMode);
+        catToast(okSave
+          ? '已清空自定义分类（' + before.join(', ') + '），上面选的 ' +
+            (s.categories || []).length + ' 个还在'
+          : '清空失败：浏览器存储满了，清掉一些缓存再试');
       })
     ]));
 
