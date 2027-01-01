@@ -376,5 +376,46 @@ class SniffFilterTest {
             "",
             browserDefaultNewTabUrl(BrowserSearchEngine.BING, incognito = true),
         )
+        // R18 开关打开：主页走起始页（搜索引擎入口 + 站点入口）
+        org.junit.Assert.assertEquals(
+            "",
+            browserDefaultNewTabUrl(
+                BrowserSearchEngine.BING, incognito = false, r18Sites = true,
+            ),
+        )
+        org.junit.Assert.assertEquals(10, BROWSER_R18_SITES.size)
+        org.junit.Assert.assertEquals(
+            BROWSER_R18_SITES.size,
+            BROWSER_R18_SITES.map { it.url }.distinct().size,
+        )
+    }
+
+    @org.junit.Test
+    fun scriptUpdateKeepsEnabledAndDedupesBuiltin() {
+        fun script(id: String, version: String, enabled: Boolean, at: Long, builtin: Boolean = false) =
+            StoredScript(
+                id = id,
+                meta = UserScriptMeta(name = "XVideos 一键下载", namespace = "local.xvideos.downloader", version = version),
+                code = "// $version",
+                enabled = enabled,
+                updatedAt = at,
+                builtin = builtin,
+            )
+        val builtinOff = script("builtin", "3.9.18", enabled = false, at = 1, builtin = true)
+        val importedOn = script("user", "3.9.30", enabled = true, at = 2)
+        // 有同名导入版时列表只留一条（更新版），内置不单独露
+        val shown = visibleScripts(builtinOff, listOf(importedOn))
+        assertEquals(1, shown.size)
+        assertEquals("3.9.30", shown[0].meta.version)
+        assertTrue(shown[0].enabled)
+        // 没有导入版时显示内置那条
+        assertEquals(1, visibleScripts(builtinOff, emptyList()).size)
+        // 历史重复合并：保留最新版，任一开着就开（更新不关开关）
+        val merged = dedupeScripts(listOf(importedOn, script("old", "3.9.20", false, 1)))
+        assertEquals(1, merged.size)
+        assertTrue(merged[0].enabled)
+        val merged2 = dedupeScripts(listOf(script("a", "1", true, 1), script("b", "2", false, 2)))
+        assertEquals("2", merged2[0].meta.version)
+        assertTrue(merged2[0].enabled)
     }
 }

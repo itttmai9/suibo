@@ -784,7 +784,7 @@ private fun AboutSettings() {
             context.packageManager
                 .getPackageInfo(context.packageName, 0)
                 .versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.5.0"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.5.3"
     }
     // 顶部：图标 + 名字 + 版本（跟随备关于页一样的版式）
     Column(
@@ -838,6 +838,7 @@ private fun AboutSettings() {
         AboutRow("音乐", "本地播放、歌单、歌词、均衡器")
         AboutRow("下载", "排队、断点续传、进度上流体云")
         AboutRow("浏览器", "资源嗅探、油猴脚本")
+        AboutRow("拖进度预览", SeekStripStats.summary(context))
     }
     Spacer(Modifier.height(12.dp))
     SettingCard(1) {

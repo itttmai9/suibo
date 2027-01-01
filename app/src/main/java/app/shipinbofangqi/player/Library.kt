@@ -310,7 +310,9 @@ internal fun coverCacheKey(
     bucket: Int,
     blurred: Boolean,
 ): String =
-    "cover-v3|$bucket|${if (blurred) "blur" else "clear"}|$uriString" +
+    // 模糊版升 v5：v4 强模糊成纯色块，作废重新生成中间档
+    "${if (blurred) "cover-v5" else "cover-v3"}|$bucket|" +
+        "${if (blurred) "blur" else "clear"}|$uriString" +
         "|$sizeBytes|$dateModifiedSec"
 
 private fun coverMemoryKey(item: VideoItem, bucket: Int, blurred: Boolean): String =
@@ -557,6 +559,8 @@ private fun readCoverDiskCacheWithLegacy(
 ): Bitmap? {
     val file = coverDiskFile(context, item, bucket, blurred)
     readCoverDiskCache(file, maxWidth)?.let { return it }
+    // 旧版模糊封面强度不对，不迁移复用，重新生成中间档
+    if (blurred) return null
     for (legacyBucket in listOf(bucket, 384, 512, 256).distinct()) {
         val legacyFile = coverDiskFileForKey(
             context, legacyCoverKey(item, legacyBucket, blurred), blurred,
@@ -960,17 +964,63 @@ private fun extractCoverFrame(context: Context, item: VideoItem, bucket: Int): B
 }
 
 /**
- * 真模糊：先把图缩到极小（宽 18px，细节全丢），再放大到存图宽度，
- * 内容看不清，不是只盖一层半透明。结果同样进内存+磁盘缓存。
+ * 模糊封面的极小图宽度：12px。
+ * 多档渲染对比：18px 旧版轮廓太清楚，7px 三遍平均只剩纯色块像占位图；
+ * 12px 加一遍邻域平均保留画面明暗分布和大概轮廓，细节看不清。
  */
-private fun makeBlurredCover(src: Bitmap, bucket: Int): Bitmap {
-    val tinyW = 18
-    val tinyH = (src.height * tinyW / src.width.coerceAtLeast(1)).coerceIn(6, 32)
-    val tiny = Bitmap.createScaledBitmap(src, tinyW, tinyH, true)
+internal const val BLUR_TINY_WIDTH = 12
+
+/** 极小图上的邻域平均遍数：一遍即可，再多会糊成纯色。 */
+internal const val BLUR_PASSES = 1
+
+/**
+ * 真模糊：先把图缩到极小（宽 12px），在极小图上做一遍邻域平均，
+ * 最后放大到存图宽度。能看出是模糊的画面，但看不清内容。
+ * 结果同样进内存+磁盘缓存（模糊版只存模糊的）。
+ */
+internal fun makeBlurredCover(src: Bitmap, bucket: Int): Bitmap {
+    val tinyW = BLUR_TINY_WIDTH
+    val tinyH = ((src.height.toFloat() * tinyW / src.width.coerceAtLeast(1)) + 0.5f).toInt().coerceIn(3, 16)
+    var tiny = Bitmap.createScaledBitmap(src, tinyW, tinyH, true)
+    // 极小图上一遍 3x3 平均，抹掉细节但保留明暗分布
+    repeat(BLUR_PASSES) {
+        val px = IntArray(tinyW * tinyH)
+        tiny.getPixels(px, 0, tinyW, 0, 0, tinyW, tinyH)
+        val blurredPx = boxBlurPixels(px, tinyW, tinyH)
+        val next = Bitmap.createBitmap(tinyW, tinyH, Bitmap.Config.ARGB_8888)
+        next.setPixels(blurredPx, 0, tinyW, 0, 0, tinyW, tinyH)
+        if (tiny !== src) tiny.recycle()
+        tiny = next
+    }
     val outW = blurredCoverWidth(bucket)
     val outH = (tinyH * outW / tinyW).coerceAtMost(outW * 9 / 16).coerceAtLeast(1)
     val out = Bitmap.createScaledBitmap(tiny, outW, outH, true)
     if (tiny !== out) tiny.recycle()
+    return out
+}
+
+/** 3x3 邻域平均（边缘夹取），纯逻辑可单测。 */
+internal fun boxBlurPixels(px: IntArray, w: Int, h: Int): IntArray {
+    if (w <= 0 || h <= 0 || px.size < w * h) return px.copyOf()
+    val out = IntArray(w * h)
+    for (y in 0 until h) {
+        for (x in 0 until w) {
+            var r = 0; var g = 0; var b = 0; var n = 0
+            for (dy in -1..1) {
+                for (dx in -1..1) {
+                    val sx = (x + dx).coerceIn(0, w - 1)
+                    val sy = (y + dy).coerceIn(0, h - 1)
+                    val c = px[sy * w + sx]
+                    r += (c shr 16) and 0xff
+                    g += (c shr 8) and 0xff
+                    b += c and 0xff
+                    n++
+                }
+            }
+            out[y * w + x] = (0xff shl 24) or ((r / n) shl 16) or
+                ((g / n) shl 8) or (b / n)
+        }
+    }
     return out
 }
 

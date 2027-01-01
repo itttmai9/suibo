@@ -529,4 +529,35 @@ class PlayerLogicTest {
         // reset 后第一次 move 以落点为基准
         assertEquals(0.3f, s.move(0.3f), 0.0001f)
     }
+
+    @Test
+    fun pinchZoom_clampsScale() {
+        assertEquals(2f, pinchZoomScale(1f, 2f), 0.0001f)
+        assertEquals(4f, pinchZoomScale(2f, 3f), 0.0001f)
+        assertEquals(1f, pinchZoomScale(1f, 0.5f), 0.0001f)
+        assertEquals(1f, pinchZoomScale(1f, Float.NaN), 0.0001f)
+    }
+
+    @Test
+    fun clampZoomOffset_keepsEdgesOnScreen() {
+        assertEquals(0f, clampZoomOffset(500f, 1f, 1000), 0.0001f)
+        assertEquals(500f, clampZoomOffset(900f, 2f, 1000), 0.0001f)
+        assertEquals(-500f, clampZoomOffset(-900f, 2f, 1000), 0.0001f)
+        assertEquals(120f, clampZoomOffset(120f, 2f, 1000), 0.0001f)
+    }
+
+    @Test
+    fun doubleTapAction_zoomVsSeek() {
+        assertEquals(DoubleTapAction.RESET_ZOOM, doubleTapAction(0.5f, true))
+        assertEquals(DoubleTapAction.ZOOM_IN, doubleTapAction(0.5f, false))
+        assertEquals(DoubleTapAction.SEEK, doubleTapAction(0.1f, false))
+        assertEquals(DoubleTapAction.SEEK, doubleTapAction(0.9f, false))
+    }
+
+    @Test
+    fun nextOrientationMode_cycles() {
+        assertEquals(OrientationMode.PORTRAIT, nextOrientationMode(OrientationMode.AUTO))
+        assertEquals(OrientationMode.LANDSCAPE, nextOrientationMode(OrientationMode.PORTRAIT))
+        assertEquals(OrientationMode.AUTO, nextOrientationMode(OrientationMode.LANDSCAPE))
+    }
 }

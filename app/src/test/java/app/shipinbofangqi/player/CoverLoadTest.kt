@@ -285,3 +285,32 @@ class CoverLoadTest {
         assertEquals(listOf("first", "shared", "other"), order)
     }
 }
+
+class BlurStrengthTest {
+    @Test
+    fun blurTinyWidth_isMiddleStrength() {
+        // 多档渲染对比选中间档：18px 太清楚，7px 纯色块，12px 一遍刚好
+        assertEquals(12, BLUR_TINY_WIDTH)
+        assertEquals(1, BLUR_PASSES)
+    }
+
+    @Test
+    fun boxBlur_flattensDetail() {
+        // 黑白棋盘格三遍邻域平均后应接近均匀灰（纯逻辑验证）
+        val w = 7; val h = 4
+        var px = IntArray(w * h) { i ->
+            if ((i % w + i / w) % 2 == 0) 0xff000000.toInt() else 0xffffffff.toInt()
+        }
+        repeat(3) { px = boxBlurPixels(px, w, h) }
+        val values = px.map { it and 0xff }
+        assertTrue(values.max() - values.min() < 40)
+    }
+
+    @Test
+    fun blurredCacheKey_isV5() {
+        assertTrue(
+            coverCacheKey("content://media/1", 1, 2, 320, blurred = true)
+                .startsWith("cover-v5|"),
+        )
+    }
+}

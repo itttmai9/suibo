@@ -242,6 +242,8 @@ internal object BrowserSession {
     var desktopDefault by mutableStateOf(false)
     /** 手势缩放（双指放大页面）开关。页面文字大小不再提供设置，固定默认 100%。 */
     var gestureZoom by mutableStateOf(true)
+    /** R18 站点入口开关：默认关，打开后浏览器主页显示内置站点。 */
+    var r18Sites by mutableStateOf(false)
     var fullscreenView by mutableStateOf<View?>(null)
     var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var jsDialog by mutableStateOf<BrowserJsDialog?>(null)
@@ -288,6 +290,7 @@ internal object BrowserSession {
         )
         desktopDefault = prefs.getBoolean("desktop_default", false)
         gestureZoom = prefs.getBoolean("gesture_zoom", true)
+        r18Sites = prefs.getBoolean("r18_sites", false)
         // 老版本的页面文字大小（text_zoom）直接忽略并清掉，恢复默认 100%
         if (prefs.contains("text_zoom") || prefs.contains("sniff_size_preset")) {
             prefs.edit().remove("text_zoom").remove("sniff_size_preset").apply()
@@ -351,6 +354,7 @@ internal object BrowserSession {
             ?.putBoolean("ad_block", adBlock)
             ?.putBoolean("desktop_default", desktopDefault)
             ?.putBoolean("gesture_zoom", gestureZoom)
+            ?.putBoolean("r18_sites", r18Sites)
             ?.apply()
     }
 
@@ -442,7 +446,7 @@ internal object BrowserSession {
         // （选了 Bing 就打开 Bing）；无痕标签保持空白起始页，不自动打开
         // 任何网页，起始页上只放当前搜索引擎一个入口，点开才去。
         // 已有标签（恢复的旧标签）不走这里，页面保持原样不被换掉。
-        val target = url.ifBlank { browserDefaultNewTabUrl(engine, incognito) }
+        val target = url.ifBlank { browserDefaultNewTabUrl(engine, incognito, r18Sites) }
         tab.pendingUrl = target
         tab.url = target
         tabs += tab
@@ -981,8 +985,11 @@ private fun createBrowserWebView(context: Context, tab: BrowserTabState): WebVie
                     tab.sniffPageUrl = url
                     tab.sniffItems.clear()
                     tab.pagePosterUrl = ""
-                    tab.injectedScripts.clear()
                 }
+                // 每次开始加载（包括同网址重载、后退/前进）都是新页面，
+                // 必须清注入记录；旧逻辑只在网址变化时清，重载同页时
+                // injectUserScripts 以为脚本注入过了直接跳过，脚本就失效了。
+                tab.injectedScripts.clear()
             }
             tab.canGoBack = view.canGoBack()
             tab.canGoForward = view.canGoForward()
@@ -1452,8 +1459,30 @@ internal fun browserSearchEngineHomeUrl(engine: BrowserSearchEngine): String = w
  * 无痕标签返回空（空白起始页，不自动打开任何网页，起始页上只放
  * 当前搜索引擎一个入口）。地址栏搜索两种标签都用所选搜索引擎。
  */
-internal fun browserDefaultNewTabUrl(engine: BrowserSearchEngine, incognito: Boolean): String =
-    if (incognito) "" else browserSearchEngineHomeUrl(engine)
+internal fun browserDefaultNewTabUrl(
+    engine: BrowserSearchEngine,
+    incognito: Boolean,
+    r18Sites: Boolean = false,
+): String =
+    // R18 开关打开时主页用随播起始页：搜索引擎入口在上、站点入口在下；
+    // 关掉恢复直接打开搜索引擎主页。
+    if (incognito || r18Sites) "" else browserSearchEngineHomeUrl(engine)
+
+/** R18 开关打开后浏览器主页显示的内置站点（用户选定的 10 个）。 */
+internal data class BrowserR18Site(val name: String, val url: String)
+
+internal val BROWSER_R18_SITES = listOf(
+    BrowserR18Site("XVideos", "https://www.xvideos.com"),
+    BrowserR18Site("Pornhub", "https://www.pornhub.com"),
+    BrowserR18Site("xHamster", "https://xhamster.com"),
+    BrowserR18Site("SpankBang", "https://spankbang.com"),
+    BrowserR18Site("Eporner", "https://www.eporner.com"),
+    BrowserR18Site("MissAV", "https://missav.ws"),
+    BrowserR18Site("Jable", "https://jable.tv"),
+    BrowserR18Site("Hanime1", "https://hanime1.me"),
+    BrowserR18Site("nhentai", "https://nhentai.net"),
+    BrowserR18Site("E-Hentai", "https://e-hentai.org"),
+)
 
 /** 老版本默认塞进书签的三个搜索引擎（标题+网址都对上才算默认的）。 */
 internal fun isDefaultSearchBookmark(bookmark: BrowserBookmark): Boolean {
@@ -2849,11 +2878,12 @@ fun BrowserTab(
     }
 
     fun goHome() {
-        if (tab.incognito) {
-            // 无痕主页就是空白起始页，不自动打开网页
+        if (tab.incognito || BrowserSession.r18Sites) {
+            // 无痕主页是空白起始页；R18 开关打开时主页也是起始页，
+            // 搜索引擎入口和站点入口都在起始页上。
             tab.sniffItems.clear()
             tab.pagePosterUrl = ""
-            tab.title = "无痕标签"
+            tab.title = if (tab.incognito) "无痕标签" else "新标签"
             tab.url = ""
             tab.error = null
             tab.httpError = null
@@ -4613,7 +4643,11 @@ private fun clearBrowserData(context: Context) {
 // ---- 起始页 ----
 
 @Composable
-private fun BrowserStartPage(incognito: Boolean, onOpen: (String) -> Unit) {
+private fun BrowserStartPage(
+    incognito: Boolean,
+    onOpen: (String) -> Unit,
+    showR18: Boolean = BrowserSession.r18Sites,
+) {
     Column(
         Modifier
             .fillMaxSize()
@@ -4690,6 +4724,54 @@ private fun BrowserStartPage(incognito: Boolean, onOpen: (String) -> Unit) {
                     )
                 }
                 Icon(AppIcons.ChevronRight, contentDescription = null)
+            }
+        }
+        if (showR18) {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "R18 站点",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Spacer(Modifier.height(12.dp))
+            // 10 个站点 5 个一排、共两排，整齐不挤
+            BROWSER_R18_SITES.chunked(5).forEach { rowSites ->
+                Row(Modifier.fillMaxWidth()) {
+                    rowSites.forEach { site ->
+                        Column(
+                            Modifier.weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onOpen(site.url) }
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Surface(
+                                modifier = Modifier.size(52.dp),
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor =
+                                    MaterialTheme.colorScheme.onPrimaryContainer,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        site.name.first().toString(),
+                                        style = MaterialTheme.typography.titleLarge
+                                            .copy(fontWeight = FontWeight.Bold),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                site.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
         }
         if (BrowserSession.bookmarks.isNotEmpty()) {
@@ -4775,6 +4857,12 @@ private fun BrowserStartPage(incognito: Boolean, onOpen: (String) -> Unit) {
     }
 }
 
+/** 截图场景指定浏览器演示状态：主页是否显示 R18、设置里开关状态。 */
+object BrowserDemoState {
+    var homeR18: Boolean? = null
+    var r18: Boolean = false
+}
+
 // ---- demo 假浏览器（截图检查用，不联网、不建 WebView）----
 
 @Composable
@@ -4858,7 +4946,15 @@ private fun DemoBrowser(
                 }
             }
             Box(Modifier.fillMaxWidth().height(3.dp))
-            Column(
+            if (BrowserDemoState.homeR18 != null) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    BrowserStartPage(
+                        incognito = false,
+                        onOpen = {},
+                        showR18 = BrowserDemoState.homeR18 == true,
+                    )
+                }
+            } else Column(
                 Modifier.weight(1f).fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
             ) {
@@ -5203,11 +5299,13 @@ fun BrowserScriptsSettingsGroup(demo: Boolean, onExpectExternalUi: (Boolean) -> 
     var demoAdBlock by remember { mutableStateOf(true) }
     var demoDesktopDefault by remember { mutableStateOf(false) }
     var demoGestureZoom by remember { mutableStateOf(true) }
+    var demoR18 by remember { mutableStateOf(BrowserDemoState.r18) }
     val engine = if (demo) demoEngine else BrowserSession.engine
     val adBlock = if (demo) demoAdBlock else BrowserSession.adBlock
     val desktopDefault =
         if (demo) demoDesktopDefault else BrowserSession.desktopDefault
     val gestureZoom = if (demo) demoGestureZoom else BrowserSession.gestureZoom
+    val r18Sites = if (demo) demoR18 else BrowserSession.r18Sites
     var clearKind by remember { mutableStateOf<BrowserClearKind?>(null) }
     var moreOpen by remember { mutableStateOf(false) }
     var scriptsOpen by remember { mutableStateOf(false) }
@@ -5266,6 +5364,19 @@ fun BrowserScriptsSettingsGroup(demo: Boolean, onExpectExternalUi: (Boolean) -> 
                         demoGestureZoom = on
                     } else {
                         BrowserSession.updateGestureZoom(on)
+                    }
+                },
+            )
+            BrowserSwitchRow(
+                title = "R18 站点",
+                subtitle = "浏览器主页显示",
+                checked = r18Sites,
+                onCheckedChange = { on ->
+                    if (demo) {
+                        demoR18 = on
+                    } else {
+                        BrowserSession.r18Sites = on
+                        BrowserSession.saveSettings()
                     }
                 },
             )

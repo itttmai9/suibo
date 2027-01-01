@@ -262,6 +262,42 @@ data class StoredScript(
     val builtin: Boolean = false,
 )
 
+/** 同一脚本的判定：同名+同命名空间（内置与导入/更新下载的是同一份）。 */
+internal fun sameScriptIdentity(a: UserScriptMeta, b: UserScriptMeta): Boolean =
+    a.name == b.name && a.namespace == b.namespace
+
+/**
+ * 列表里真正显示的脚本：已有同名导入/更新版时，内置那份不再单独露一条，
+ * 只留一份（更新版），免得用户看到两个一样的。注入去重同理。
+ */
+internal fun visibleScripts(
+    builtin: StoredScript?,
+    user: List<StoredScript>,
+): List<StoredScript> {
+    val deduped = dedupeScripts(user)
+    return if (builtin != null && deduped.none { sameScriptIdentity(it.meta, builtin.meta) }) {
+        listOf(builtin) + deduped
+    } else {
+        deduped
+    }
+}
+
+/** 同名重复合并成一条：保留最新版，开关取「任一开着就开」，不因更新变关。 */
+internal fun dedupeScripts(list: List<StoredScript>): List<StoredScript> {
+    val byIdentity = LinkedHashMap<Pair<String, String>, StoredScript>()
+    for (script in list) {
+        val key = script.meta.name to script.meta.namespace
+        val old = byIdentity[key]
+        byIdentity[key] = when {
+            old == null -> script
+            script.updatedAt >= old.updatedAt ->
+                script.copy(enabled = script.enabled || old.enabled)
+            else -> old.copy(enabled = old.enabled || script.enabled)
+        }
+    }
+    return byIdentity.values.toList()
+}
+
 /** 内置 XVideos 下载脚本的固定 id（开关状态单独存，默认关）。 */
 const val BUILTIN_XVIDEOS_SCRIPT_ID = "builtin-xvideos-downloader"
 private const val BUILTIN_XVIDEOS_ASSET = "builtin/xvideos-downloader.user.js"
@@ -338,8 +374,9 @@ object ScriptStore {
                 List(arr.length()) { i -> storedScriptFromJson(arr.getJSONObject(i)) }
             }.getOrDefault(emptyList())
         }
-        cache = list
-        return list
+        val deduped = dedupeScripts(list)
+        cache = deduped
+        return deduped
     }
 
     @Synchronized
@@ -364,11 +401,13 @@ object ScriptStore {
             code = code,
             enabled = old?.enabled ?: true,
         )
-        val next = if (old != null) {
-            current.map { if (it.id == old.id) script else it }
-        } else {
-            current + script
-        }
+        val next = dedupeScripts(
+            if (old != null) {
+                current.map { if (it.id == old.id) script else it }
+            } else {
+                current + script
+            }
+        )
         save(context, next)
         return next to (old != null)
     }
@@ -1121,6 +1160,23 @@ private fun demoStoredScripts(): List<StoredScript> = listOf(
         enabled = false,
         builtin = true,
     ),
+    // 演示同名去重：已导入/更新版与内置同名时列表只显示这一条（开着）
+    StoredScript(
+        id = "demo-xvideos-updated",
+        meta = UserScriptMeta(
+            name = "XVideos 一键下载",
+            namespace = "local.xvideos.downloader",
+            version = "3.9.31",
+            description = "作者主页自由勾选批量下载；单个视频一键下载",
+            author = "Muse",
+            updateUrl = "https://raw.githubusercontent.com/itttmai9/suibo/main/" +
+                "userscript/xvideos-downloader-suibo.user.js",
+            matches = listOf("*://*.xvideos.com/*", "*://xvideos.com/*"),
+            runAt = "document-idle",
+        ),
+        code = "// ==UserScript==\n// @name XVideos 一键下载\n// ==/UserScript==\n",
+        enabled = true,
+    ),
     StoredScript(
         id = "demo-night",
         meta = UserScriptMeta(
@@ -1273,14 +1329,13 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
         setUpdateState(script.id, ScriptUpdateUiState.Updating)
         val (next, _) = ScriptStore.upsert(context, available.meta, available.code)
         scripts = if (script.builtin) {
-            // 新版开关跟内置那份保持一致
+            // 开关取「内置/已导入任一开着就开」：更新不能把开着的变关。
+            // 更新版装成普通脚本后，内置那份在列表里自动让位，只留一条。
+            val installed = next.first { sameScriptIdentity(it.meta, available.meta) }
             ScriptStore.setEnabled(
                 context,
-                next.first {
-                    it.meta.name == available.meta.name &&
-                        it.meta.namespace == available.meta.namespace
-                }.id,
-                script.enabled,
+                installed.id,
+                script.enabled || installed.enabled,
             )
         } else {
             next
@@ -1288,7 +1343,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
         setUpdateState(script.id, ScriptUpdateUiState.UpToDate)
         toast(
             if (script.builtin) {
-                "已更新到 ${available.meta.version}，新版在下面列表里"
+                "已更新到 ${available.meta.version}，开关保持不变"
             } else {
                 "「${script.meta.name}」已更新到 ${available.meta.version}"
             }
@@ -1302,7 +1357,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
             return
         }
         if (checkingAll) return
-        val targets = (listOfNotNull(builtinScript) + scripts)
+        val targets = visibleScripts(builtinScript, scripts)
             .filter { it.meta.effectiveUpdateUrl.isNotEmpty() }
         if (targets.isEmpty()) {
             toast("这些脚本都没有更新地址，没法联网检查")
@@ -1483,7 +1538,8 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                 )
             }
             Spacer(Modifier.height(8.dp))
-            if (scripts.isEmpty() && builtinScript == null) {
+            val shownScripts = visibleScripts(builtinScript, scripts)
+            if (shownScripts.isEmpty()) {
                 Text(
                     "还没有脚本。把脚本文件（.user.js）导进来就能用。",
                     style = MaterialTheme.typography.bodyMedium,
@@ -1491,7 +1547,7 @@ internal fun ScriptManagerSection(demo: Boolean, onExpectExternalUi: (Boolean) -
                     modifier = Modifier.padding(vertical = 12.dp),
                 )
             } else {
-                (listOfNotNull(builtinScript) + scripts).forEachIndexed { index, script ->
+                shownScripts.forEachIndexed { index, script ->
                     if (index > 0) Spacer(Modifier.height(4.dp))
                     Row(
                         Modifier

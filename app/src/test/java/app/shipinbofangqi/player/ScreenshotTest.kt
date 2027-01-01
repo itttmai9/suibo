@@ -63,12 +63,16 @@ abstract class ScreenshotBase(
             scenario.startsWith("folders") -> "文件夹"
             scenario.startsWith("recent") -> "最近"
             scenario.startsWith("favorites") -> "收藏"
+            scenario.startsWith("music-sleep") -> "定时关闭"
             scenario.startsWith("music") -> "音乐"
             scenario.startsWith("download") -> "下载"
             scenario.startsWith("browser") -> "嗅探到"
             scenario.startsWith("sniff") -> "嗅探"
+            scenario.startsWith("settings-browser-r18") -> "R18 站点"
             scenario.startsWith("settings") -> "设置"
             scenario.startsWith("lock") -> "视频已锁定"
+            scenario.startsWith("player-more") -> "更多"
+            scenario.startsWith("player-speed") -> "播放速度"
             scenario.startsWith("player") -> "已静音"
             scenario.startsWith("vault-locked") -> "隐私空间"
             scenario.startsWith("vault-setup") -> "设置密码"
@@ -105,6 +109,8 @@ class ShotRecentLight : ScreenshotBase("recent-light")
 class ShotFavoritesLight : ScreenshotBase("favorites-light")
 class ShotMusicLight : ScreenshotBase("music-light")
 class ShotMusicDark : ScreenshotBase("music-dark")
+class ShotMusicSleepLight : ScreenshotBase("music-sleep-light")
+class ShotMusicSleepDark : ScreenshotBase("music-sleep-dark")
 class ShotDownloadLight : ScreenshotBase("download-light")
 class ShotDownloadDark : ScreenshotBase("download-dark")
 class ShotBrowserLight : ScreenshotBase("browser-light")
@@ -122,6 +128,8 @@ class ShotLockLight : ScreenshotBase("lock-light")
 class ShotLockDark : ScreenshotBase("lock-dark")
 class ShotPlayerLight : ScreenshotBase("player-light")
 class ShotPlayerDark : ScreenshotBase("player-dark")
+class ShotPlayerMoreLight : ScreenshotBase("player-more-light")
+class ShotPlayerMoreDark : ScreenshotBase("player-more-dark")
 class ShotEmptyLight : ScreenshotBase("empty-light")
 class ShotEmptyDark : ScreenshotBase("empty-dark")
 
@@ -147,3 +155,20 @@ class ShotVideosLargeDark : ScreenshotBase("videos-large-dark")
 class ShotSettingsLargeLight : ScreenshotBase("settings-large-light")
 class ShotMusicLargeDark : ScreenshotBase("music-large-dark")
 class ShotDownloadCompactDark : ScreenshotBase("download-compact-dark")
+
+class ShotPlayerSpeedDark : ScreenshotBase("player-speed-dark")
+
+@Config(sdk = [33], qualifiers = "w914dp-h411dp-xxhdpi")
+class ShotPlayerLandscapeDark : ScreenshotBase("player-dark")
+
+@Config(sdk = [33], qualifiers = "w914dp-h411dp-xxhdpi")
+class ShotPlayerMoreLandscapeDark : ScreenshotBase("player-more-dark")
+
+@Config(sdk = [33], qualifiers = "w914dp-h411dp-xxhdpi")
+class ShotPlayerSpeedLandscapeDark : ScreenshotBase("player-speed-dark")
+
+class ShotBrowserR18Light : ScreenshotBase("browser-r18-light")
+class ShotBrowserR18Dark : ScreenshotBase("browser-r18-dark")
+class ShotBrowserHomeOffDark : ScreenshotBase("browser-home-dark")
+class ShotSettingsBrowserR18Light : ScreenshotBase("settings-browser-r18-light")
+class ShotSettingsBrowserR18Dark : ScreenshotBase("settings-browser-r18-dark")

@@ -219,6 +219,35 @@ fun dragKind(dx: Float, dy: Float, startXFraction: Float, thresholdPx: Float): D
 fun doubleTapSeekMs(xFraction: Float, stepSeconds: Int): Long =
     if (xFraction < 0.5f) -stepSeconds * 1000L else stepSeconds * 1000L
 
+// ---- 双指缩放（纯换算，可单测） ----
+const val MAX_ZOOM_SCALE = 4f
+
+fun clampZoomScale(scale: Float): Float =
+    if (scale.isNaN()) 1f else scale.coerceIn(1f, MAX_ZOOM_SCALE)
+
+/** 捏合：起始倍率 × 两指距离变化比例。 */
+fun pinchZoomScale(startScale: Float, distanceRatio: Float): Float =
+    clampZoomScale(startScale * if (distanceRatio.isNaN() || distanceRatio <= 0f) 1f else distanceRatio)
+
+/** 放大后平移上限：画面边缘不许拖出屏幕，倍率 1 时不许平移。 */
+fun clampZoomOffset(offset: Float, scale: Float, sizePx: Int): Float {
+    if (sizePx <= 0) return 0f
+    val max = (clampZoomScale(scale) - 1f) * sizePx / 2f
+    return offset.coerceIn(-max, max)
+}
+
+enum class DoubleTapAction { SEEK, ZOOM_IN, RESET_ZOOM }
+
+/**
+ * 双击分工，不和快进快退打架：已放大时双击恢复；
+ * 没放大时双击中间放大、双击左右快退快进。
+ */
+fun doubleTapAction(xFraction: Float, zoomed: Boolean): DoubleTapAction = when {
+    zoomed -> DoubleTapAction.RESET_ZOOM
+    xFraction in 0.35f..0.65f -> DoubleTapAction.ZOOM_IN
+    else -> DoubleTapAction.SEEK
+}
+
 /** 横滑调进度：整屏宽度对应多少秒（长视频滑得快一点，但封顶）。 */
 fun seekSpanMs(durationMs: Long): Long = when {
     durationMs <= 0 -> 120_000L
@@ -323,6 +352,13 @@ fun orientationLockShortLabel(mode: OrientationMode): String = when (mode) {
     OrientationMode.AUTO -> "方向自动"
     OrientationMode.PORTRAIT -> "竖屏锁定"
     OrientationMode.LANDSCAPE -> "横屏锁定"
+}
+
+/** 左下角方向按钮点一下直接循环：自动 → 竖屏锁定 → 横屏锁定 → 自动，不弹弹窗。 */
+fun nextOrientationMode(mode: OrientationMode): OrientationMode = when (mode) {
+    OrientationMode.AUTO -> OrientationMode.PORTRAIT
+    OrientationMode.PORTRAIT -> OrientationMode.LANDSCAPE
+    OrientationMode.LANDSCAPE -> OrientationMode.AUTO
 }
 
 fun orientationLockMenuLabel(mode: OrientationMode): String = when (mode) {

@@ -410,4 +410,13 @@ class MusicLogicTest {
         assertTrue(isSyncedLyrics(lines))
         assertTrue(lines.size >= 6)
     }
+
+    @Test
+    fun mergeSongLists_dedupesAcrossSources() {
+        val scanned = song("content://media/1", title = "Limit 70").copy(sizeBytes = 100)
+        val downloadDup = song("content://downloads/9", title = "Limit 70").copy(sizeBytes = 100)
+        val manual = song("content://doc/2", title = "手动歌")
+        val merged = mergeSongLists(listOf(scanned), listOf(downloadDup, manual), listOf(manual))
+        assertEquals(listOf("content://media/1", "content://doc/2"), merged.map { it.id })
+    }
 }

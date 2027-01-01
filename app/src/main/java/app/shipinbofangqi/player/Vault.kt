@@ -4455,15 +4455,24 @@ private fun VaultLockedContent(
 
 /** 封面：解锁后内存里生成真封面（上锁清除，明文不落盘）；其余用图标。 */
 @Composable
-private fun VaultCover(entry: VaultEntry, demo: Boolean) {
+private fun VaultCover(entry: VaultEntry, demo: Boolean, coverMode: CoverMode = CoverMode.NORMAL) {
     val context = LocalContext.current
     var bitmap by remember(entry.id) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(entry.id, entry.missing, demo) {
-        if (demo || entry.missing) return@LaunchedEffect
+    LaunchedEffect(entry.id, entry.missing, demo, coverMode) {
+        if (demo || entry.missing || coverMode == CoverMode.HIDDEN) {
+            bitmap = null
+            return@LaunchedEffect
+        }
         if (entry.kind != VaultKind.IMAGE && entry.kind != VaultKind.VIDEO) {
             return@LaunchedEffect
         }
-        bitmap = Vault.coverBitmap(context, entry)
+        val raw = Vault.coverBitmap(context, entry)
+        // 与列表/继续观看一致：模糊设置下空间封面也用同一档模糊
+        bitmap = if (raw != null && coverMode == CoverMode.BLUR) {
+            makeBlurredCover(raw, 320)
+        } else {
+            raw
+        }
     }
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -4615,6 +4624,7 @@ fun VaultTab(
             val entries = remember(version, unlocked) { Vault.entries() }
             VaultListContent(
                 entries = entries, demo = false,
+                coverMode = store.settings.coverMode,
                 onPlayVideo = onPlayVideo, onPlayMusic = onPlayMusic,
                 onExpectExternalUi = onExpectExternalUi,
             )
@@ -4626,6 +4636,7 @@ fun VaultTab(
 private fun VaultListContent(
     entries: List<VaultEntry>,
     demo: Boolean,
+    coverMode: CoverMode = CoverMode.NORMAL,
     onPlayVideo: (VaultEntry) -> Unit,
     onPlayMusic: (VaultEntry) -> Unit,
     onExpectExternalUi: (Boolean) -> Unit,
@@ -4872,7 +4883,7 @@ private fun VaultListContent(
                             }
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
-                        VaultCover(entry, demo)
+                        VaultCover(entry, demo, coverMode)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(

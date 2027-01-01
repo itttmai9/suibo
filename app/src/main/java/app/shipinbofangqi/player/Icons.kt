@@ -235,6 +235,15 @@ object AppIcons {
         moveTo(12f, 9f); verticalLineTo(12.8f); lineTo(15f, 14.5f)
         moveTo(9.5f, 2.5f); horizontalLineTo(14.5f)
     }
+    // 倍速：仪表盘 + 指针
+    val Speed = icon("speed") {
+        moveTo(4.5f, 17.5f)
+        arcTo(8f, 8f, 0f, false, true, 19.5f, 17.5f)
+        moveTo(12f, 17.5f); lineTo(16f, 10.5f)
+        moveTo(12f, 17.5f)
+        arcTo(1.2f, 1.2f, 0f, true, true, 12f, 15.1f)
+        arcTo(1.2f, 1.2f, 0f, true, true, 12f, 17.5f)
+    }
     // 画面大小：屏幕框 + 对角缩放箭头
     val Aspect = icon("aspect") {
         moveTo(4f, 6f); horizontalLineTo(20f); verticalLineTo(18f)
@@ -257,6 +266,21 @@ object AppIcons {
         moveTo(9f, 20f); horizontalLineTo(5.5f)
         arcTo(1.5f, 1.5f, 0f, false, true, 4f, 18.5f)
         verticalLineTo(15f)
+    }
+    // 退出铺满：四角箭头向内收
+    val FullscreenExit = icon("fullscreen-exit") {
+        moveTo(9f, 4f); verticalLineTo(7.5f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 7.5f, 9f)
+        horizontalLineTo(4f)
+        moveTo(20f, 9f); horizontalLineTo(16.5f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 15f, 7.5f)
+        verticalLineTo(4f)
+        moveTo(15f, 20f); verticalLineTo(16.5f)
+        arcTo(1.5f, 1.5f, 0f, false, false, 16.5f, 15f)
+        horizontalLineTo(20f)
+        moveTo(4f, 15f); horizontalLineTo(7.5f)
+        arcTo(1.5f, 1.5f, 0f, false, false, 9f, 16.5f)
+        verticalLineTo(20f)
     }
     val Refresh = icon("refresh") {
         moveTo(19.5f, 12f)
@@ -476,5 +500,29 @@ object AppIcons {
         curveTo(19f, 16.5f, 16f, 19.5f, 12f, 19.5f)
         curveTo(9f, 19.5f, 6.5f, 18f, 5.2f, 15.5f)
         moveTo(8.2f, 15.8f); lineTo(5f, 15.2f); lineTo(5.6f, 18.4f)
+    }
+    // 竖屏锁定：竖着的手机框 + 锁点
+    val PortraitLock = icon("portrait-lock") {
+        moveTo(8f, 3.5f); horizontalLineTo(16f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 17.5f, 5f)
+        verticalLineTo(19f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 16f, 20.5f)
+        horizontalLineTo(8f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 6.5f, 19f)
+        verticalLineTo(5f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 8f, 3.5f)
+        moveTo(10.5f, 17.5f); horizontalLineTo(13.5f)
+    }
+    // 横屏锁定：横着的手机框 + 锁点
+    val LandscapeLock = icon("landscape-lock") {
+        moveTo(5f, 6.5f); horizontalLineTo(19f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 20.5f, 8f)
+        verticalLineTo(16f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 19f, 17.5f)
+        horizontalLineTo(5f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 3.5f, 16f)
+        verticalLineTo(8f)
+        arcTo(1.5f, 1.5f, 0f, false, true, 5f, 6.5f)
+        moveTo(17.5f, 10.5f); verticalLineTo(13.5f)
     }
 }

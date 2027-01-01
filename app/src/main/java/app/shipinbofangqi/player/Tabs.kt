@@ -154,7 +154,7 @@ fun CoverImage(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                // 模糊封面本身已是真模糊（缩到 18px 再放大），不再叠系统
+                // 模糊封面本身已模糊处理（缩到 12px 再放大），不再叠系统
                 // 实时模糊——每行一个 blur 在滑动时很吃 GPU
                 modifier = Modifier
                     .fillMaxSize()

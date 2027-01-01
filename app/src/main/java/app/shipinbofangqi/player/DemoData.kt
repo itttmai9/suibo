@@ -124,7 +124,18 @@ fun applyScreenshotScenario(
             setTab(Tab.VIDEO); setVideoSub(VideoSubTab.VAULT)
         }
         name == "music" -> setTab(Tab.MUSIC)
+        name == "music-sleep" -> { MusicDemoState.openSleep = true; setTab(Tab.MUSIC) }
         name == "download" -> setTab(Tab.DOWNLOAD)
+        name == "browser-r18" -> {
+            BrowserDemoState.homeR18 = true; setBrowserOpen(true)
+        }
+        name == "browser-home" -> {
+            BrowserDemoState.homeR18 = false; setBrowserOpen(true)
+        }
+        name == "settings-browser-r18" -> {
+            BrowserDemoState.r18 = true
+            setTab(Tab.SETTINGS); setSettingsGroup("browser")
+        }
         name == "browser" || name == "sniff" -> setBrowserOpen(true)
         name == "settings" -> setTab(Tab.SETTINGS)
         name.startsWith("settings-") -> {
@@ -144,3 +155,5 @@ fun applyScreenshotScenario(
         else -> setTab(Tab.VIDEO)
     }
 }
+
+object MusicDemoState { var openSleep = false }

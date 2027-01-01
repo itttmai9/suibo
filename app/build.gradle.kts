@@ -16,39 +16,38 @@ android {
         applicationId = "app.shipinbofangqi.player"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "1.5.0"
+        versionCode = 21
+        versionName = "1.5.4"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
-    // 签名：仓库不含任何签名密钥。用自己的密钥在 local.properties 里配置：
-    // signing.storeFile / signing.storePassword / signing.keyAlias / signing.keyPassword
-    // 没配置时 release 包不签名（可先 assembleDebug 试用）。
+    // 固定签名密钥 release.keystore 放在工程根目录，随用户自己的源码包一起保存，
+    // 保证以后覆盖升级。不要公开这个文件（公开会让别人冒充本应用发更新包）。
+    // 密码/别名可用 local.properties 覆盖：signing.storePassword 等。
     val localProps = Properties().apply {
         val f = rootProject.file("local.properties")
         if (f.exists()) f.inputStream().use { load(it) }
     }
-    val storeFilePath = localProps.getProperty("signing.storeFile", "")
-    val projectKeystore = if (storeFilePath.isNotBlank()) rootProject.file(storeFilePath) else null
+    val projectKeystore = rootProject.file("release.keystore")
     signingConfigs {
-        if (projectKeystore != null && projectKeystore.exists()) {
+        if (projectKeystore.exists()) {
             create("projectRelease") {
                 storeFile = projectKeystore
-                storePassword = localProps.getProperty("signing.storePassword", "")
-                keyAlias = localProps.getProperty("signing.keyAlias", "")
-                keyPassword = localProps.getProperty("signing.keyPassword", "")
+                storePassword = localProps.getProperty("signing.storePassword", "shipinbofangqi")
+                keyAlias = localProps.getProperty("signing.keyAlias", "shipinbofangqi")
+                keyPassword = localProps.getProperty("signing.keyPassword", "shipinbofangqi")
             }
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (projectKeystore != null && projectKeystore.exists()) {
+            if (projectKeystore.exists()) {
                 signingConfig = signingConfigs.getByName("projectRelease")
             }
         }
         debug {
-            if (projectKeystore != null && projectKeystore.exists()) {
+            if (projectKeystore.exists()) {
                 signingConfig = signingConfigs.getByName("projectRelease")
             }
         }
@@ -58,7 +57,19 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     testOptions {
-        unitTests { isIncludeAndroidResources = true }
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty(
+                    "robolectric.dependency.dir",
+                    System.getenv("HOME") + "/workspace/tools/robolectric-android-all"
+                )
+                it.systemProperty("screenshot.dir", System.getenv("SCREENSHOT_DIR") ?: "/tmp/vp-screenshots")
+                it.maxHeapSize = "2g"
+                it.testLogging { showStandardStreams = true; exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+            }
+        }
     }
     buildFeatures {
         compose = true
@@ -115,3 +126,74 @@ kotlin {
     }
 }
 
+// 本地沙箱环境 Gradle test worker 开不了 socket，用 JavaExec 直接跑 JUnit。
+// 普通开发环境直接用 ./gradlew testDebugUnitTest 即可。
+fun JavaExec.configureJUnit(classEnv: String, defaultClasses: String) {
+    dependsOn("compileDebugUnitTestKotlin", "packageDebugUnitTestForUnitTest", "generateDebugUnitTestConfig")
+    classpath = files(
+        layout.buildDirectory.dir("intermediates/javac/debugUnitTest/classes"),
+        layout.buildDirectory.dir("intermediates/built_in_kotlinc/debugUnitTest/compileDebugUnitTestKotlin/classes"),
+        layout.buildDirectory.dir("intermediates/java_res/debugUnitTest/processDebugUnitTestJavaRes/out"),
+        layout.buildDirectory.dir("generated/res/resValues/debugUnitTest"),
+        configurations.getByName("debugUnitTestRuntimeClasspath"),
+        layout.buildDirectory.dir("intermediates/aar_main_jar/debug/bundleDebugClassesToRuntimeJar"),
+        layout.buildDirectory.dir("intermediates/runtime_library_classes_jar/debug/bundleDebugClassesToRuntimeJar"),
+        layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes"),
+        layout.buildDirectory.dir("intermediates/javac/debug/classes"),
+        layout.buildDirectory.dir("intermediates/java_res/debug/processDebugJavaRes/out"),
+        layout.buildDirectory.dir("intermediates/merged_java_res/debug/mergeDebugJavaResource")
+    )
+    classpath += files(
+        System.getenv("ANDROID_HOME") + "/platforms/android-37.1/android.jar",
+        layout.buildDirectory.dir("intermediates/unit_test_config_directory/debugUnitTest/generateDebugUnitTestConfig/out")
+    )
+    classpath += files(
+        file(System.getenv("HOME") + "/workspace/tools/gradle-home-vp/caches/9.3.1/transforms")
+            .walkTopDown().filter { it.isFile && it.name == "classes.jar" }.toList()
+    )
+    workingDir = projectDir
+    mainClass.set("org.junit.runner.JUnitCore")
+    args = (System.getenv(classEnv) ?: defaultClasses).split(",")
+    maxHeapSize = "2g"
+    jvmArgs("--add-opens", "java.base/java.net=ALL-UNNAMED")
+    systemProperty("robolectric.offline", "true")
+    System.getenv("TMPDIR")?.let { systemProperty("java.io.tmpdir", it) }
+    systemProperty(
+        "robolectric.dependency.dir",
+        System.getenv("HOME") + "/workspace/tools/robolectric-android-all"
+    )
+    systemProperty("screenshot.dir", System.getenv("SCREENSHOT_DIR") ?: "/tmp/vp-screenshots")
+    System.getenv("SCREENSHOT_SCENARIO")?.let { systemProperty("screenshot.scenario", it) }
+}
+
+tasks.register<JavaExec>("unitTestRun") {
+    configureJUnit(
+        "TEST_CLASSES",
+        "app.shipinbofangqi.player.PureLogicTest," +
+            "app.shipinbofangqi.player.MusicLogicTest," +
+            "app.shipinbofangqi.player.DownloadLogicTest," +
+            "app.shipinbofangqi.player.SniffScriptsTest," +
+            "app.shipinbofangqi.player.SniffFilterTest," +
+            "app.shipinbofangqi.player.VaultTest," +
+            "app.shipinbofangqi.player.PlayerLogicTest," +
+            "app.shipinbofangqi.player.BrowserLogicTest," +
+            "app.shipinbofangqi.player.ToolsLogicTest," +
+            "app.shipinbofangqi.player.ScriptOnlineTest," +
+            "app.shipinbofangqi.player.CoverLoadTest," +
+            "app.shipinbofangqi.player.BlurStrengthTest"
+    )
+}
+
+tasks.register<JavaExec>("screenshotTest") {
+    configureJUnit(
+        "SHOT_CLASSES",
+        "app.shipinbofangqi.player.ShotVideosLight,app.shipinbofangqi.player.ShotVideosDark,app.shipinbofangqi.player.ShotFoldersLight,app.shipinbofangqi.player.ShotRecentLight,app.shipinbofangqi.player.ShotFavoritesLight,app.shipinbofangqi.player.ShotMusicLight,app.shipinbofangqi.player.ShotMusicDark,app.shipinbofangqi.player.ShotDownloadLight,app.shipinbofangqi.player.ShotDownloadDark,app.shipinbofangqi.player.ShotBrowserLight,app.shipinbofangqi.player.ShotBrowserDark,app.shipinbofangqi.player.ShotSniffLight,app.shipinbofangqi.player.ShotSettingsLight,app.shipinbofangqi.player.ShotSettingsDark,app.shipinbofangqi.player.ShotSettingsVideo,app.shipinbofangqi.player.ShotSettingsMusic,app.shipinbofangqi.player.ShotSettingsDownload,app.shipinbofangqi.player.ShotSettingsBrowser,app.shipinbofangqi.player.ShotSettingsPrivacy,app.shipinbofangqi.player.ShotSettingsPrivacyDark,app.shipinbofangqi.player.ShotLockLight,app.shipinbofangqi.player.ShotLockDark,app.shipinbofangqi.player.ShotPlayerLight,app.shipinbofangqi.player.ShotPlayerDark,app.shipinbofangqi.player.ShotEmptyLight,app.shipinbofangqi.player.ShotEmptyDark,app.shipinbofangqi.player.ShotVaultLight,app.shipinbofangqi.player.ShotVaultDark,app.shipinbofangqi.player.ShotVaultLockedLight,app.shipinbofangqi.player.ShotVaultLockedDark,app.shipinbofangqi.player.ShotVaultSetupLight,app.shipinbofangqi.player.ShotVaultSetupDark,app.shipinbofangqi.player.ShotSniffDark,app.shipinbofangqi.player.ShotSettingsAppearanceLight,app.shipinbofangqi.player.ShotSettingsAppearanceDark,app.shipinbofangqi.player.ShotSettingsMusicDark,app.shipinbofangqi.player.ShotSettingsBrowserDark,app.shipinbofangqi.player.ShotSettingsVideoDark,app.shipinbofangqi.player.ShotSettingsDownloadDark,app.shipinbofangqi.player.ShotSettingsAboutLight,app.shipinbofangqi.player.ShotVideosCompactLight,app.shipinbofangqi.player.ShotVideosCompactDark,app.shipinbofangqi.player.ShotVideosLargeLight,app.shipinbofangqi.player.ShotVideosLargeDark,app.shipinbofangqi.player.ShotSettingsLargeLight,app.shipinbofangqi.player.ShotMusicLargeDark,app.shipinbofangqi.player.ShotDownloadCompactDark"
+    )
+}
+
+tasks.register<JavaExec>("startupTestRun") {
+    configureJUnit(
+        "STARTUP_CLASSES",
+        "app.shipinbofangqi.player.StartupTest,app.shipinbofangqi.player.StartupTestSdk33"
+    )
+}

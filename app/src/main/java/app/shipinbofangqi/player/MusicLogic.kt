@@ -34,6 +34,29 @@ fun songMetaLine(song: SongItem): String =
 
 enum class MusicSortMode { TIME, NAME, DURATION }
 
+/**
+ * 合并多来源歌曲（系统音乐表 + 下载表 + 手动添加 + 当前队列），去重。
+ * 同一首歌在不同来源 uri 可能不同，用「标题+大小」再兜一层；
+ * 大小未知时只按 uri/id 去重，避免把同名不同歌误合并。
+ */
+fun mergeSongLists(vararg lists: List<SongItem>): List<SongItem> {
+    val seenUri = HashSet<String>()
+    val seenTitleSize = HashSet<String>()
+    val out = mutableListOf<SongItem>()
+    for (list in lists) for (song in list) {
+        val uriKey = song.uriString.ifBlank { song.id }
+        val titleSizeKey = if (song.sizeBytes > 0) {
+            song.title.lowercase() + "|" + song.sizeBytes
+        } else null
+        if (uriKey in seenUri) continue
+        if (titleSizeKey != null && titleSizeKey in seenTitleSize) continue
+        seenUri += uriKey
+        if (titleSizeKey != null) seenTitleSize += titleSizeKey
+        out += song
+    }
+    return out
+}
+
 fun sortSongs(list: List<SongItem>, mode: MusicSortMode): List<SongItem> = when (mode) {
     MusicSortMode.TIME -> list.sortedByDescending { it.dateAddedSec }
     MusicSortMode.NAME -> list.sortedBy { it.title.lowercase() }

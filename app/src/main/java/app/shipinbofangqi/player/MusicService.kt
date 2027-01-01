@@ -55,6 +55,7 @@ object MusicPrefs {
     const val KEY_EQ_LEVELS = "eq_levels"
     /** 用户自己填过的定时分钟数，下次打开时预填。 */
     const val KEY_CUSTOM_SLEEP_MINUTES = "custom_sleep_minutes"
+    const val KEY_MANUAL_SONGS = "manual_songs"
 
     fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -105,6 +106,36 @@ class MusicStore private constructor(context: Context) {
         private set
     var recentIds by mutableStateOf(loadIdList(MusicPrefs.KEY_RECENT))
         private set
+    /** 手动添加 / 外部打开过的歌：系统音乐表扫不到（比如 Download 里）也留在列表里。 */
+    var manualSongs by mutableStateOf(loadManualSongs())
+        private set
+
+    fun addManualSong(song: SongItem) {
+        if (song.uriString.isBlank() || song.id.startsWith("demo-")) return
+        manualSongs = mergeSongLists(listOf(song), manualSongs).take(200)
+        saveManualSongs()
+    }
+
+    fun removeManualSong(uriString: String) {
+        if (manualSongs.none { it.uriString == uriString }) return
+        manualSongs = manualSongs.filter { it.uriString != uriString }
+        saveManualSongs()
+    }
+
+    private fun loadManualSongs(): List<SongItem> {
+        val s = prefs.getString(MusicPrefs.KEY_MANUAL_SONGS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(s)
+            List(arr.length()) { songFromJson(arr.getJSONObject(it)) }
+                .filter { it.uriString.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveManualSongs() {
+        val arr = JSONArray()
+        manualSongs.forEach { arr.put(songToJson(it)) }
+        prefs.edit().putString(MusicPrefs.KEY_MANUAL_SONGS, arr.toString()).apply()
+    }
 
     fun isFavorite(songId: String): Boolean = songId in favoriteIds
 
@@ -297,7 +328,7 @@ object EqualizerController {
                 // 把持久化的增益对齐到实际波段数
                 levels = eqLevelsForPreset(levels, bandFreqsMilliHz.size, minLevel, maxLevel)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             // 探的过程中出错同样不下结论，等播放时用真实 session 再试
         } finally {
             runCatching { eq.release() }
@@ -554,15 +585,30 @@ object MusicEngine {
             val p = player ?: return
             consecutiveErrors++
             val song = currentSong
-            lastError = "「${song?.title ?: "这首歌"}」播不了，已跳过"
-            // 还有下一首就自动跳过去，别卡死在一首坏文件上
-            if (consecutiveErrors < queue.size && p.hasNextMediaItem()) {
-                p.seekToNextMediaItem()
-                p.prepare()
-                p.play()
-            } else {
+            val badIndex = currentIndex
+            // 文件已删/播不了：把这首从队列和手动列表清掉，不残留播放条
+            if (song != null) {
+                appContext?.let { MusicStore.get(it).removeManualSong(song.uriString) }
+            }
+            if (badIndex in queue.indices) {
+                queue = queue.toMutableList().also { it.removeAt(badIndex) }
+                runCatching { p.removeMediaItem(badIndex) }
+            }
+            if (queue.isEmpty()) {
+                currentIndex = -1
                 isPlaying = false
-                lastError = "「${song?.title ?: "这首歌"}」播不了"
+                positionMs = 0L
+                durationMs = 0L
+                runCatching { p.stop() }
+                runCatching { p.clearMediaItems() }
+                lastError = "「${song?.title ?: "这首歌"}」文件已不存在，已清理"
+                saveQueueState()
+                appContext?.let { runCatching { it.stopService(Intent(it, MusicService::class.java)) } }
+            } else {
+                currentIndex = p.currentMediaItemIndex.coerceIn(0, queue.lastIndex)
+                lastError = "「${song?.title ?: "这首歌"}」播不了，已跳过"
+                runCatching { p.prepare(); p.play() }
+                saveQueueState()
             }
         }
     }
@@ -689,9 +735,12 @@ object MusicEngine {
         val song = SongItem(
             id = uriString,
             uriString = uriString,
-            title = title.ifBlank { "音乐" },
-            folderName = "下载",
+            title = title.ifBlank { "音乐" }.substringBeforeLast('.').ifBlank { "音乐" },
+            folderName = "Download",
+            folderPath = "Download",
         )
+        // 外部打开/下载的歌记进手动列表，音乐页能看到（系统音乐表不收 Download）
+        runCatching { MusicStore.get(context).addManualSong(song) }
         playQueue(context, listOf(song), 0)
     }
 
@@ -831,6 +880,29 @@ object MusicEngine {
         }
     }
 
+    /** 关闭播放条：停止播放、清队列、收通知。 */
+    fun closePlayer(context: Context) {
+        runOnMain {
+            init(context)
+            mainHandler.removeCallbacks(sleepRunnable)
+            sleepDeadlineMs = 0L
+            sleepAfterCurrent = false
+            queue = emptyList()
+            currentIndex = -1
+            isPlaying = false
+            positionMs = 0L
+            durationMs = 0L
+            runCatching { player?.stop() }
+            runCatching { player?.clearMediaItems() }
+            saveQueueState()
+            runCatching {
+                context.applicationContext.stopService(
+                    Intent(context.applicationContext, MusicService::class.java)
+                )
+            }
+        }
+    }
+
     fun setShuffle(context: Context, value: Boolean) {
         runOnMain {
             init(context)
@@ -956,6 +1028,35 @@ class MusicService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        // startForegroundService 拉起后系统只给约 5 秒：先立刻上前台通知，
+        // 免得暂停状态点控件时 Media3 还没发通知就超时闪退。Media3 随后会更新它。
+        runCatching {
+            val channelId = "music_playback"
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                val nm = getSystemService(android.app.NotificationManager::class.java)
+                if (nm.getNotificationChannel(channelId) == null) {
+                    nm.createNotificationChannel(
+                        android.app.NotificationChannel(
+                            channelId, "音乐播放",
+                            android.app.NotificationManager.IMPORTANCE_LOW,
+                        )
+                    )
+                }
+            }
+            val notification = androidx.core.app.NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("随播音乐")
+                .setOngoing(true)
+                .build()
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    4201, notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(4201, notification)
+            }
+        }
         val player = MusicEngine.ensurePlayer(this)
         val sessionActivity = PendingIntent.getActivity(
             this,

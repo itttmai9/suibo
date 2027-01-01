@@ -29,6 +29,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -49,6 +50,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -332,6 +334,10 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     val sleepDeadlineMs = if (demo) demoSleepDeadlineMs else MusicEngine.sleepDeadlineMs
     val sleepAfterCurrent = if (demo) demoSleepAfterCurrent else MusicEngine.sleepAfterCurrent
 
+    // 列表 = 系统扫描 + 手动添加/外部打开 + 当前队列（Download 里的歌系统音乐表不收）
+    val librarySongs = if (demo) songs else mergeSongLists(
+        songs, musicStore!!.manualSongs, queueSongs,
+    )
     val playlists = if (demo) demoPlaylists else musicStore!!.playlists
     val favoriteIds = if (demo) demoFavoriteIds else musicStore!!.favoriteIds
     val recentIds = if (demo) demoRecentIds else musicStore!!.recentIds
@@ -420,7 +426,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     var playerOpen by remember { mutableStateOf(false) }
     var queueSheetOpen by remember { mutableStateOf(false) }
     var eqSheetOpen by remember { mutableStateOf(false) }
-    var sleepDialogOpen by remember { mutableStateOf(false) }
+    var sleepDialogOpen by remember { mutableStateOf(demo && MusicDemoState.openSleep) }
     var addToPlaylistSong by remember { mutableStateOf<SongItem?>(null) }
     var createPlaylistForSong by remember { mutableStateOf<SongItem?>(null) }
     var createPlaylistOpen by remember { mutableStateOf(false) }
@@ -463,6 +469,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                     },
                     Toast.LENGTH_SHORT,
                 ).show()
+                musicStore?.addManualSong(fallback)
                 playSongs(listOf(fallback), 0)
             }
         }
@@ -497,7 +504,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
     // 歌单详情的歌曲实时算（加歌/移歌后立刻刷新）
     val detailPlaylist = detailPlaylistId?.let { id -> playlists.firstOrNull { it.id == id } }
     val shownDetailSongs = if (detailPlaylist != null) {
-        resolvePlaylistSongs(detailPlaylist, songs)
+        resolvePlaylistSongs(detailPlaylist, librarySongs)
     } else {
         detailSongs
     }
@@ -742,9 +749,9 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                             )
                         }
                         category == MusicCategory.SONGS -> {
-                            val list = searchSongs(sortSongs(songs, sortMode), searchQuery)
+                            val list = searchSongs(sortSongs(librarySongs, sortMode), searchQuery)
                             when {
-                                songs.isEmpty() -> MusicEmptyState(
+                                librarySongs.isEmpty() -> MusicEmptyState(
                                     onRescan = { reloadLibrary() },
                                     onAddMusic = { launchAddMusic() },
                                 )
@@ -786,16 +793,16 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                             category == MusicCategory.ARTISTS ||
                             category == MusicCategory.FOLDERS -> {
                             val groups = when (category) {
-                                MusicCategory.ALBUMS -> groupSongsByAlbum(songs)
-                                MusicCategory.ARTISTS -> groupSongsByArtist(songs)
-                                else -> groupSongsByFolder(songs)
+                                MusicCategory.ALBUMS -> groupSongsByAlbum(librarySongs)
+                                MusicCategory.ARTISTS -> groupSongsByArtist(librarySongs)
+                                else -> groupSongsByFolder(librarySongs)
                             }.filter { group ->
                                 searchQuery.isBlank() ||
                                     group.name.contains(searchQuery.trim(), ignoreCase = true) ||
                                     searchSongs(group.songs, searchQuery).isNotEmpty()
                             }
                             if (groups.isEmpty()) {
-                                if (songs.isEmpty()) {
+                                if (librarySongs.isEmpty()) {
                                     MusicEmptyState(
                                         onRescan = { reloadLibrary() },
                                         onAddMusic = { launchAddMusic() },
@@ -873,11 +880,11 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                                         items(shown, key = { it.id }) { playlist ->
                                             PlaylistRow(
                                                 playlist = playlist,
-                                                songCount = resolvePlaylistSongs(playlist, songs).size,
+                                                songCount = resolvePlaylistSongs(playlist, librarySongs).size,
                                                 onClick = {
                                                     openDetail(
                                                         playlist.name,
-                                                        resolvePlaylistSongs(playlist, songs),
+                                                        resolvePlaylistSongs(playlist, librarySongs),
                                                         playlist.id,
                                                     )
                                                 },
@@ -891,7 +898,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                         }
                         category == MusicCategory.FAVORITES -> {
                             val list = searchSongs(
-                                sortSongs(songs.filter { it.id in favoriteIds }, sortMode),
+                                sortSongs(librarySongs.filter { it.id in favoriteIds }, sortMode),
                                 searchQuery,
                             )
                             if (list.isEmpty()) {
@@ -934,7 +941,7 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                         }
                         category == MusicCategory.RECENT -> {
                             val list = searchSongs(
-                                resolveSongsByIds(recentIds, songs), searchQuery
+                                resolveSongsByIds(recentIds, librarySongs), searchQuery
                             )
                             if (list.isEmpty()) {
                                 EmptyState(
@@ -1001,6 +1008,12 @@ fun MusicTab(store: Store, demo: Boolean, onExpectExternalUi: (Boolean) -> Unit)
                     onClick = { playerOpen = true },
                     onToggle = { togglePlayPause() },
                     onNext = { playNext() },
+                    onClose = {
+                        playerOpen = false
+                        if (demo) {
+                            demoQueue = emptyList(); demoPlaying = false
+                        } else MusicEngine.closePlayer(context)
+                    },
                 )
             }
         }
@@ -1872,6 +1885,7 @@ private fun MiniPlayerBar(
     onClick: () -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
+    onClose: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1924,6 +1938,14 @@ private fun MiniPlayerBar(
                         AppIcons.Next,
                         contentDescription = "下一首",
                         modifier = Modifier.size(28.dp),
+                    )
+                }
+                IconButton(onClick = onClose) {
+                    Icon(
+                        AppIcons.Close,
+                        contentDescription = "关闭播放",
+                        modifier = Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -2586,106 +2608,199 @@ private fun EqualizerSheet(
 
 // ---- 小对话框 ----
 
+/**
+ * 定时关闭：常用选项等分横排成一排，其他选项放下面。
+ * 音乐和视频播放页共用；视频没有「播完这首」，多一个 90 分钟。
+ */
 @Composable
-private fun SleepDialog(
+internal fun SleepDialog(
     deadlineMs: Long,
-    afterCurrent: Boolean,
+    afterCurrent: Boolean = false,
+    showAfterCurrent: Boolean = true,
+    extraMinutes: List<Int> = emptyList(),
     initialCustomMinutes: Int = 15,
     onSelect: (minutes: Int, afterCurrent: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val options = listOf(
-        Triple("关闭", 0, false),
-        Triple("10 分钟后", 10, false),
-        Triple("20 分钟后", 20, false),
-        Triple("30 分钟后", 30, false),
-        Triple("45 分钟后", 45, false),
-        Triple("60 分钟后", 60, false),
-        Triple("播完这首就停", 0, true),
+    var customOpen by remember { mutableStateOf(false) }
+    var customText by remember { mutableStateOf(initialCustomMinutes.toString()) }
+    val customMinutes = parseCustomSleepMinutes(customText)
+
+    data class Cell(
+        val name: String,
+        val value: String,
+        val icon: ImageVector,
+        val selected: Boolean,
+        val onClick: () -> Unit,
     )
+
+    fun minuteCell(minutes: Int) = Cell(
+        name = "${minutes}分",
+        value = "",
+        icon = AppIcons.Timer,
+        selected = !afterCurrent && deadlineMs > 0 &&
+            kotlin.math.abs(
+                (deadlineMs - System.currentTimeMillis()) / 60_000 - minutes
+            ) <= 1,
+        onClick = { onSelect(minutes, false) },
+    )
+
+    val commonCells = buildList {
+        add(
+            Cell(
+                name = "关",
+                value = "",
+                icon = AppIcons.Close,
+                selected = !afterCurrent && deadlineMs <= 0,
+                onClick = { onSelect(0, false) },
+            )
+        )
+        listOf(10, 20, 30, 45, 60).forEach { add(minuteCell(it)) }
+        extraMinutes.forEach { add(minuteCell(it)) }
+    }
+    val otherCells = buildList {
+        if (showAfterCurrent) {
+            add(
+                Cell(
+                    name = "播完",
+                    value = "这首",
+                    icon = AppIcons.MusicNote,
+                    selected = afterCurrent,
+                    onClick = { onSelect(0, true) },
+                )
+            )
+        }
+        add(
+            Cell(
+                name = "自定义",
+                value = if (customOpen) "" else "${initialCustomMinutes}分钟",
+                icon = AppIcons.Settings,
+                selected = customOpen,
+                onClick = { customOpen = !customOpen },
+            )
+        )
+    }
+
+    @Composable
+    fun SleepCell(cell: Cell, modifier: Modifier = Modifier) {
+        Column(
+            modifier
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { cell.onClick() }
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (cell.selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        }
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    cell.icon,
+                    contentDescription = cell.name,
+                    tint = if (cell.selected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                cell.name,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (cell.selected) {
+                    FontWeight.SemiBold
+                } else {
+                    FontWeight.Normal
+                },
+                color = if (cell.selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+            )
+            if (cell.value.isNotEmpty()) {
+                Text(
+                    cell.value,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("定时关闭") },
         text = {
-            Column {
-                options.forEach { (label, minutes, after) ->
-                    val selected = when {
-                        after -> afterCurrent
-                        minutes == 0 -> !afterCurrent && deadlineMs <= 0
-                        else -> !afterCurrent && deadlineMs > 0 &&
-                            kotlin.math.abs(
-                                (deadlineMs - System.currentTimeMillis()) / 60_000 - minutes
-                            ) <= 1
-                    }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelect(minutes, after) }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "常用",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val cellWidth = maxWidth / commonCells.size
+                    Column {
+                        Row(Modifier.fillMaxWidth()) {
+                            commonCells.forEach { cell ->
+                                SleepCell(cell, Modifier.weight(1f))
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
                         Text(
-                            label,
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyLarge,
+                            "其他",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (selected) {
-                            Icon(
-                                AppIcons.Check,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                        Spacer(Modifier.height(8.dp))
+                        Row {
+                            otherCells.forEach { cell ->
+                                SleepCell(cell, Modifier.width(cellWidth))
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                // 自己填分钟数：1 到 600 分钟，填好点按钮就生效并记住
-                var customText by remember {
-                    mutableStateOf(initialCustomMinutes.toString())
+                if (customOpen) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = customText,
+                            onValueChange = { customText = it },
+                            modifier = Modifier.width(120.dp),
+                            suffix = { Text("分钟") },
+                            singleLine = true,
+                            isError = customText.isNotBlank() && customMinutes == null,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Button(
+                            onClick = { customMinutes?.let { onSelect(it, false) } },
+                            enabled = customMinutes != null,
+                            shape = RoundedCornerShape(20.dp),
+                        ) { Text("确定") }
+                    }
                 }
-                val customMinutes = parseCustomSleepMinutes(customText)
-                Text("自己填一个时间", style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = customText,
-                        onValueChange = { customText = it },
-                        modifier = Modifier.width(120.dp),
-                        placeholder = { Text("比如 15") },
-                        suffix = { Text("分钟") },
-                        singleLine = true,
-                        isError = customText.isNotBlank() && customMinutes == null,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Number
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Button(
-                        onClick = { customMinutes?.let { onSelect(it, false) } },
-                        enabled = customMinutes != null,
-                        shape = RoundedCornerShape(20.dp),
-                    ) { Text("就这么定") }
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    if (customText.isNotBlank() && customMinutes == null) {
-                        "填 1 到 600 之间的整数，比如 15"
-                    } else {
-                        "可以填 1 到 600 分钟，比如 15"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (customText.isNotBlank() && customMinutes == null) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
             }
         },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
     )
 }
 
@@ -3092,7 +3207,7 @@ private fun queryMediaStoreAudio(context: Context): List<SongItem> {
         context.contentResolver.query(
             collection,
             projection.toTypedArray(),
-            "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+            "${MediaStore.Audio.Media.IS_RINGTONE} = 0 AND ${MediaStore.Audio.Media.IS_NOTIFICATION} = 0 AND ${MediaStore.Audio.Media.IS_ALARM} = 0",
             null,
             "${MediaStore.Audio.Media.DATE_ADDED} DESC",
         )?.use { cursor ->
@@ -3142,6 +3257,53 @@ private fun queryMediaStoreAudio(context: Context): List<SongItem> {
                     dateAddedSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L,
                     mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else "",
                     filePath = dataPath,
+                )
+            }
+        }
+    }
+    // Download 里的音频系统放进下载表、不进音乐表，补查一遍合并
+    return mergeSongLists(result, queryDownloadsAudio(context))
+}
+
+/** 查下载表里的音频（浏览器下载的 mp3 等）。查不到/没权限就返回空，不挡主扫描。 */
+private fun queryDownloadsAudio(context: Context): List<SongItem> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+    val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+    val result = mutableListOf<SongItem>()
+    runCatching {
+        context.contentResolver.query(
+            collection,
+            arrayOf(
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.MIME_TYPE,
+                MediaStore.Downloads.SIZE,
+                MediaStore.Downloads.DATE_ADDED,
+                MediaStore.Downloads.RELATIVE_PATH,
+            ),
+            "${MediaStore.Downloads.MIME_TYPE} LIKE 'audio/%'",
+            null,
+            "${MediaStore.Downloads.DATE_ADDED} DESC",
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+            val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(MediaStore.Downloads.MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+            val dateIdx = cursor.getColumnIndex(MediaStore.Downloads.DATE_ADDED)
+            val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+            while (cursor.moveToNext()) {
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "" else ""
+                val uri = ContentUris.withAppendedId(collection, cursor.getLong(idIdx))
+                val rel = if (relIdx >= 0) cursor.getString(relIdx)?.trimEnd('/') ?: "" else ""
+                result += SongItem(
+                    id = uri.toString(),
+                    uriString = uri.toString(),
+                    title = baseName(name).ifBlank { "未命名歌曲" },
+                    folderName = rel.substringAfterLast('/').ifBlank { "Download" },
+                    folderPath = rel.ifBlank { "Download" },
+                    sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L,
+                    dateAddedSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L,
+                    mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else "",
                 )
             }
         }

@@ -672,6 +672,31 @@ fun AppRoot(
                 modifier = Modifier.fillMaxSize(),
             ) { currentTab ->
             when {
+                scenarioName == "player-more" -> {
+                    PlayerPreview()
+                    MoreMenuDialog(
+                        items = listOf(
+                            Triple("画面大小", "完整显示") {},
+                            Triple("循环播放", "列表循环") {},
+                            Triple("定时关闭", "") {},
+                            Triple("收藏", "") {},
+                            Triple("锁定屏幕防误触", "") {},
+                            Triple("音轨与字幕", "") {},
+                            Triple("字幕设置", "开") {},
+                            Triple("均衡器", "") {},
+                            Triple("投屏到电视", "") {},
+                            Triple("提取音频", "") {},
+                            Triple("AB 循环与书签", "2 个书签") {},
+                            Triple("解码方式", "自动") {},
+                            Triple("播放网络地址", "") {},
+                        ),
+                        onDismiss = {},
+                    )
+                }
+                scenarioName == "player-speed" -> {
+                    PlayerPreview()
+                    SpeedDialog(speed = 1.25f, onSelect = {}, onDismiss = {})
+                }
                 scenarioName == "player" -> PlayerPreview()
                 currentTab == Tab.VIDEO && videoLocked -> LockScreen(onUnlock = onUnlockRequest)
                 currentTab == Tab.VIDEO -> Column(Modifier.fillMaxSize()) {

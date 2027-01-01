@@ -8,6 +8,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -183,9 +184,9 @@ internal fun retrieverFrameAt(
 }.getOrNull()
 
 /**
- * 本地/网络视频的缩略图条生成：取帧器只打开一次，
- * 按 [indices] 顺序逐张取，[onFrame] 返回 false 时停
- * （连续失败太多/已切走）。协程取消时在下一张前停下。
+ * 本地/网络视频的缩略图条生成：本地 3 个取帧器并行（旧版单取帧器
+ * 串行是慢的主因之一），按粗到细顺序抢任务；网络单路省流量。
+ * [onFrame] 返回 false 时停。协程取消时在下一张前停下。
  */
 internal suspend fun generateSeekStrip(
     context: Context,
@@ -194,30 +195,117 @@ internal suspend fun generateSeekStrip(
     indices: List<Int>,
     onFrame: suspend (index: Int, bitmap: Bitmap?) -> Boolean,
 ) {
-    withContext(Dispatchers.IO) {
-        val retriever = MediaMetadataRetriever()
-        try {
-            val opened = runCatching {
-                when {
-                    item.filePath.isNotEmpty() && File(item.filePath).canRead() ->
-                        retriever.setDataSource(item.filePath)
-                    isNetworkUrl(item.uriString) ->
-                        retriever.setDataSource(item.uriString, emptyMap())
-                    else -> retriever.setDataSource(
-                        context, Uri.parse(item.uriString),
-                    )
+    val network = isNetworkUrl(item.uriString)
+    val workers = if (network) 1 else 3
+    val cursor = java.util.concurrent.atomic.AtomicInteger(0)
+    val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+    kotlinx.coroutines.coroutineScope {
+        repeat(workers) {
+            launch(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    val opened = runCatching {
+                        when {
+                            item.filePath.isNotEmpty() && File(item.filePath).canRead() ->
+                                retriever.setDataSource(item.filePath)
+                            network ->
+                                retriever.setDataSource(item.uriString, emptyMap())
+                            else -> retriever.setDataSource(
+                                context, Uri.parse(item.uriString),
+                            )
+                        }
+                    }.isSuccess
+                    if (!opened) return@launch
+                    while (!stopped.get()) {
+                        currentCoroutineContext().ensureActive()
+                        val pos = cursor.getAndIncrement()
+                        if (pos >= indices.size) break
+                        val index = indices[pos]
+                        val bitmap = retrieverFrameAt(
+                            retriever, timesMs[index], SEEK_STRIP_THUMB_PX,
+                        )?.let { toSeekStripBitmap(it) }
+                        if (!onFrame(index, bitmap)) {
+                            stopped.set(true)
+                            break
+                        }
+                    }
+                } finally {
+                    runCatching { retriever.release() }
                 }
-            }.isSuccess
-            if (!opened) return@withContext
-            for (index in indices) {
-                currentCoroutineContext().ensureActive()
-                val bitmap = retrieverFrameAt(
-                    retriever, timesMs[index], SEEK_STRIP_THUMB_PX,
-                )?.let { toSeekStripBitmap(it) }
-                if (!onFrame(index, bitmap)) break
             }
-        } finally {
-            runCatching { retriever.release() }
+        }
+    }
+}
+
+/** 最近一次缩略图条生成耗时（关于页可看，方便用户反馈）。 */
+object SeekStripStats {
+    private const val PREF = "seek_strip_stats"
+    fun record(context: Context, frames: Int, elapsedMs: Long, source: String) {
+        runCatching {
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putInt("frames", frames)
+                .putLong("elapsedMs", elapsedMs)
+                .putString("source", source)
+                .apply()
+        }
+    }
+    fun summary(context: Context): String {
+        val p = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val frames = p.getInt("frames", 0)
+        if (frames <= 0) return "还没有记录"
+        val sec = p.getLong("elapsedMs", 0) / 1000.0
+        return "最近一次：$frames 张，${"%.1f".format(sec)} 秒（${p.getString("source", "")}）"
+    }
+}
+
+/** 本地视频缩略图条落盘缓存 key：地址+大小+修改时间+间隔。隐私空间/网络不落盘。 */
+internal fun seekStripCacheKey(item: VideoItem, intervalMs: Long): String {
+    val raw = "${item.uriString}|${item.sizeBytes}|${item.dateModifiedSec}|$intervalMs"
+    return java.security.MessageDigest.getInstance("SHA-256")
+        .digest(raw.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+}
+
+internal fun seekStripCacheDir(context: Context, item: VideoItem, intervalMs: Long): File =
+    File(File(context.cacheDir, "seekstrips"), seekStripCacheKey(item, intervalMs))
+
+/** 读已落盘的缩略图条（同视频再打开秒显）。 */
+internal fun loadSeekStripCache(dir: File, count: Int): Map<Int, Bitmap> {
+    if (!dir.isDirectory) return emptyMap()
+    val out = HashMap<Int, Bitmap>()
+    for (i in 0 until count) {
+        val f = File(dir, "$i.jpg")
+        if (f.isFile && f.length() > 0) {
+            runCatching {
+                android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+            }.getOrNull()?.let { out[i] = it }
+        }
+    }
+    return out
+}
+
+internal fun saveSeekStripFrame(dir: File, index: Int, bitmap: Bitmap) {
+    runCatching {
+        dir.mkdirs()
+        val tmp = File(dir, "$index.jpg.tmp")
+        java.io.FileOutputStream(tmp).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        }
+        if (!tmp.renameTo(File(dir, "$index.jpg"))) tmp.delete()
+    }
+}
+
+/** 缩略图条磁盘缓存上限约 48MB，超了删最旧的整条。 */
+internal fun pruneSeekStripCache(context: Context) {
+    runCatching {
+        val root = File(context.cacheDir, "seekstrips")
+        val dirs = root.listFiles()?.filter { it.isDirectory } ?: return
+        fun dirSize(d: File) = d.listFiles()?.sumOf { it.length() } ?: 0L
+        var total = dirs.sumOf { dirSize(it) }
+        for (d in dirs.sortedBy { it.lastModified() }) {
+            if (total <= 48L * 1024 * 1024) break
+            total -= dirSize(d)
+            d.deleteRecursively()
         }
     }
 }
