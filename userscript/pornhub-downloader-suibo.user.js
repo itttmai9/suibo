@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.0
-// @description  批量/单个下载转随播；分类/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；设置导入导出
+// @version      0.2.2
+// @description  批量/单个下载转随播；分类全量自动识别/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片开关；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
 // @match        *://pornhub.com/*
@@ -59,12 +59,84 @@
   if (settings.hideDone == null) settings.hideDone = true;
   if (settings.hidePending == null) settings.hidePending = false;
   if (settings.showHidden == null) settings.showHidden = false;
+  if (settings.hideShorts == null) settings.hideShorts = true;
   var blockedAuthors = cleanList(load('phdl_blocked_authors', []));
   var pendingAuthors = cleanList(load('phdl_pending_authors', []));
   var hiddenAuthors = cleanList(load('phdl_hidden_authors', []));
   var doneSet = new Set((load('phdl_done_all', []) || []).map(String));
   var catNames = load('phdl_catnames', {}) || {};
   var catCache = load('phdl_video_cats', {}) || {};
+  /* 内置常见分类兜底（编号为官网 /video?c= 编号）；全量靠运行时拉官网补齐 */
+  var BUILTIN_CATS = {
+    '1':'亚洲人 Asian','2':'群交 Orgy','3':'素人 Amateur','4':'大屁股 Big Ass',
+    '5':'宝贝 Babe','6':'胖女人 BBW','7':'大鸡鸡 Big Dick','8':'大奶 Big Tits',
+    '9':'金发 Blonde','10':'BDSM/捆绑','11':'褐发 Brunette','12':'专业 Professional',
+    '13':'口交 Blowjob','14':'颜射群 Bukkake','15':'中出 Creampie','16':'射精 Cumshot',
+    '17':'黑人 Ebony','18':'恋物 Fetish','19':'拳交 Fisting','20':'手交 Handjob',
+    '21':'硬核 Hardcore','22':'自慰 Masturbation','23':'玩具 Toys','24':'户外 Outdoor',
+    '25':'跨种族 Interracial','26':'拉丁 Latina','27':'女同 Lesbian','28':'熟女 Mature',
+    '29':'MILF 熟女','30':'色情明星 Pornstar','31':'真人秀 Reality','32':'搞笑 Funny',
+    '33':'脱衣舞 Striptease','34':'跳舞 Dancing','35':'肛交 Anal','36':'动漫 Hentai',
+    '37':'青少年18+ Teen','38':'高清 HD','41':'第一人称 POV','42':'红发 Red Head',
+    '43':'复古 Vintage','53':'派对 Party','55':'欧洲 Euro','57':'合集 Compilation',
+    '59':'小奶 Small Tits','61':'摄像头 Webcam','65':'三人行 Threesome',
+    '67':'粗暴 Rough Sex','69':'潮吹 Squirt','72':'双插 Double Penetration',
+    '73':'女性向 Female Friendly','74':'骆驼趾 Camel Toe','78':'按摩 Massage',
+    '79':'大学 College','86':'动画 Animated','88':'校园 School','95':'德国人 German',
+    '98':'阿拉伯 Arabic','99':'俄罗斯 Russian','102':'巴西 Brazilian',
+    '111':'日本人 Japanese','241':'Cosplay 角色扮演'
+  };
+  /* 官网接口返回英文名时的中文对照（没对照的保留英文原名） */
+  var CAT_ZH = {
+    'asian':'亚洲人','anal':'肛交','amateur':'素人','big ass':'大屁股','big tits':'大奶',
+    'big dick':'大鸡鸡','blonde':'金发','brunette':'褐发','bdsm':'BDSM','bondage':'捆绑',
+    'blowjob':'口交','creampie':'中出','cumshot':'射精','ebony':'黑人','fetish':'恋物',
+    'fisting':'拳交','handjob':'手交','hardcore':'硬核','masturbation':'自慰','toys':'玩具',
+    'outdoor':'户外','interracial':'跨种族','latina':'拉丁','lesbian':'女同','mature':'熟女',
+    'milf':'MILF 熟女','pornstar':'色情明星','reality':'真人秀','funny':'搞笑','dancing':'跳舞',
+    'hentai':'动漫','teen':'青少年18+','hd':'高清','pov':'第一人称','red head':'红发',
+    'vintage':'复古','party':'派对','euro':'欧洲','compilation':'合集','small tits':'小奶',
+    'webcam':'摄像头','threesome':'三人行','rough sex':'粗暴','squirt':'潮吹','massage':'按摩',
+    'college':'大学','animated':'动画','german':'德国人','arabic':'阿拉伯','russian':'俄罗斯',
+    'brazilian':'巴西','japanese':'日本人','cosplay':'Cosplay','homemade':'自制',
+    'couples':'情侣','solo female':'单人女','solo male':'单人男','gangbang':'群交',
+    'orgy':'群交','bbw':'胖女人','babe':'宝贝','professional':'专业','bukkake':'颜射群',
+    'striptease':'脱衣舞','double penetration':'双插','female friendly':'女性向',
+    'camel toe':'骆驼趾','school':'校园','korean':'韩国人','indian':'印度','thai':'泰国',
+    'chinese':'中国','filipina':'菲律宾','vietnamese':'越南','indonesian':'印尼',
+    'french':'法国','italian':'意大利','spanish':'西班牙','british':'英国','czech':'捷克',
+    'polish':'波兰','turkish':'土耳其','mexican':'墨西哥','colombian':'哥伦比亚',
+    'argentinian':'阿根廷','romantic':'浪漫','role play':'角色扮演','gaming':'电玩',
+    'virtual reality':'VR','60fps':'60帧','4k':'4K','closed captions':'字幕',
+    'described video':'解说','transgender':'变性','gay':'男同','bisexual':'双性',
+    'bareback':'无套','fingering':'指交','female orgasm':'女性高潮','kissing':'接吻',
+    'lingerie':'内衣','stockings':'丝袜','pantyhose':'连裤袜','heels':'高跟鞋',
+    'tattoo':'纹身','piercing':'穿孔','hairy':'多毛','shaved':'剃毛','natural':'天然',
+    'pregnant':'怀孕','lactating':'哺乳','old/young':'老少','cougar':'熟女','gilf':'老年熟女',
+    'step fantasy':'继亲幻想','family':'家庭','casting':'选角','public':'公共场所',
+    'shower':'淋浴','bath':'浴缸','kitchen':'厨房','office':'办公室','car':'车里',
+    'beach':'海滩','pool':'泳池','gym':'健身房','hotel':'酒店','bedroom':'卧室',
+    'voyeur':'偷窥','hidden cam':'隐藏摄像头','spy':'偷拍','upskirt':'裙底',
+    'foot fetish':'恋足','feet':'脚','smoking':'抽烟','pissing':'尿','shemale':'人妖',
+    'muscular':'肌肉','skinny':'瘦','petite':'娇小','curvy':'丰满','tall':'高个',
+    'short hair':'短发','long hair':'长发','glasses':'眼镜','nerdy':'书呆子',
+    'uniform':'制服','nurse':'护士','teacher':'老师','maid':'女仆','secretary':'秘书',
+    'babysitter':'保姆','cheerleader':'啦啦队','goth':'哥特','emo':'非主流',
+    'cartoon':'卡通','3d':'3D','ai':'AI','asmr':'ASMR','joi':'JOI','femdom':'女王',
+    'humiliation':'羞辱','spanking':'打屁股','whipping':'鞭打','latex':'乳胶',
+    'leather':'皮革','pvc':'PVC','nylon':'尼龙','satin':'缎面','velvet':'天鹅绒'
+  };
+  function catDisplayName(id, name) {
+    var n = String(name || '').trim();
+    if (!n) return BUILTIN_CATS[id] || ('分类 ' + id);
+    if (/[\u4e00-\u9fff]/.test(n)) return n;
+    var zh = CAT_ZH[n.toLowerCase()];
+    return zh ? (zh + ' ' + n) : n;
+  }
+  Object.keys(BUILTIN_CATS).forEach(function (id) {
+    if (!catNames[id]) catNames[id] = BUILTIN_CATS[id];
+  });
+
   var quality = load('phdl_quality', '720') || '720';
 
   function saveSettings() { save('phdl_block', settings); }
@@ -624,8 +696,8 @@
       return false;
     });
     if (!author && isAuthorPage) author = currentAuthor;
-    var thumb = img ? (img.getAttribute('data-src') || img.getAttribute('data-thumb_url') ||
-      img.getAttribute('src') || '') : '';
+    var thumb = img ? (lazyUrlOf(img) || img.getAttribute('src') || '') : '';
+    if (/^data:/.test(thumb)) thumb = '';
     // 时长：先找专门的时长元素，没有再从卡片文字里认 mm:ss / hh:mm:ss
     var durationSec = 0;
     var durEl = $('.duration, .videoDuration, [class*="duration" i]', card);
@@ -659,30 +731,145 @@
     };
   }
   function allCards() {
-    var seen = {}, out = [];
+    // 同一视频会在推荐区、短片区、列表里重复出现：按卡片元素去重，
+    // 不能按 viewkey 去重，否则后面那张没封面条、也不判屏蔽（截图问题）
+    var seen = [], out = [];
     $$('a[href*="viewkey="]').forEach(function (a) {
-      var key = viewkeyOf(a.getAttribute('href'));
-      if (!key || seen[key]) return;
-      seen[key] = 1;
-      var info = cardInfo(cardContainer(a));
+      if (!viewkeyOf(a.getAttribute('href'))) return;
+      var card = cardContainer(a);
+      if (seen.indexOf(card) !== -1) return;
+      seen.push(card);
+      var info = cardInfo(card);
       if (info) out.push(info);
     });
     return out;
   }
 
-  /* ---------- 分类发现 ---------- */
+  /* ---------- 封面懒加载兜底（黑块封面） ---------- */
+  // 网站封面是懒加载：真图在 data-src 等属性里，src 是占位/空。
+  // 滚动没触发或被我们的重判打断时封面一直黑。主动把真图填回 src。
+  function lazyUrlOf(img) {
+    var attrs = ['data-src', 'data-thumb_url', 'data-thumb-url', 'data-image',
+      'data-original', 'data-lazy-src', 'data-mediabook'];
+    for (var i = 0; i < attrs.length; i++) {
+      var v = img.getAttribute(attrs[i]);
+      if (v && /^https?:\/\//.test(v)) return v;
+    }
+    var ss = img.getAttribute('data-srcset') || img.getAttribute('srcset') || '';
+    var m = ss.match(/https?:\/\/[^\s,]+/);
+    return m ? m[0] : '';
+  }
+  function forceThumbs(card) {
+    $$('img', card).forEach(function (img) {
+      var real = lazyUrlOf(img);
+      var cur = img.getAttribute('src') || '';
+      var placeholder = !cur || /^data:/.test(cur) ||
+        /placeholder|blank|loading|1x1|spacer/i.test(cur) ||
+        (img.complete && img.naturalWidth === 0);
+      if (real && placeholder && cur !== real) {
+        img.removeAttribute('loading');
+        img.src = real;
+      }
+      if (real || cur) {
+        // 懒加载淡入没触发时 opacity 会一直是 0，看着就是黑块
+        if (getComputedStyle(img).opacity === '0') img.style.opacity = '1';
+        if (getComputedStyle(img).visibility === 'hidden') img.style.visibility = 'visible';
+      }
+    });
+    $$('video', card).forEach(function (v) {
+      var poster = v.getAttribute('data-poster') || v.getAttribute('data-src') || '';
+      if (poster && !v.getAttribute('poster')) v.setAttribute('poster', poster);
+    });
+  }
+
+  /* ---------- 分类发现（自动识别） ----------
+     1) 页面上任何 /video?c=编号 链接、data-category-id 元素出现新分类，自动收录；
+     2) 运行时向官网拉全量：/webmasters/categories（官方分类表）+ /categories 分类页，
+        合并进设置，缓存 7 天；页面语言名（中文）优先，不被英文名覆盖。 */
+  var CAT_GENERIC = { '视频':1,'分类':1,'全部':1,'热门':1,'最新':1,'更多':1,
+    'videos':1,'categories':1,'all':1,'more':1,'home':1,'首页':1 };
+  function cleanCatName(raw) {
+    var name = String(raw || '').replace(/\s+/g, ' ').trim()
+      .replace(/[\d,.]+\s*(个)?\s*(视频|videos?)$/i, '').trim()
+      .replace(/\s*[（(][\d,.]+[)）]$/, '').trim();
+    if (!name || name.length > 40) return '';
+    if (CAT_GENERIC[name.toLowerCase()]) return '';
+    if (/^[\d\s,.%]+$/.test(name)) return '';
+    return name;
+  }
+  function addCatName(id, rawName, overwrite) {
+    id = String(id || '');
+    if (!/^\d+$/.test(id)) return false;
+    var name = cleanCatName(rawName);
+    if (!name) return false;
+    var cur = catNames[id];
+    var disp = catDisplayName(id, name);
+    /* 中文名不被英文名覆盖；英文名可被页面中文名升级 */
+    if (cur && !overwrite) {
+      var curZh = /[\u4e00-\u9fff]/.test(cur), newZh = /[\u4e00-\u9fff]/.test(disp);
+      if (curZh && !newZh) return false;
+      if (cur === disp) return false;
+    }
+    if (cur === disp) return false;
+    catNames[id] = disp;
+    return true;
+  }
   function discoverCategories(root) {
     var changed = false;
     $$('a[href*="c="]', root || document).forEach(function (a) {
       var href = a.getAttribute('href') || '';
       var m = href.match(/[?&]c=(\d+)/);
       if (!m) return;
-      var name = a.textContent.replace(/\s+/g, ' ').trim();
-      if (name && name.length < 40 && catNames[m[1]] !== name) {
-        catNames[m[1]] = name; changed = true;
-      }
+      var img = a.querySelector && a.querySelector('img');
+      var name = a.textContent || a.getAttribute('title') ||
+        a.getAttribute('aria-label') || (img && img.getAttribute('alt')) || '';
+      if (addCatName(m[1], name)) changed = true;
+    });
+    $$('[data-category-id], [data-cat-id]', root || document).forEach(function (n) {
+      var id = n.getAttribute('data-category-id') || n.getAttribute('data-cat-id');
+      if (addCatName(id, n.textContent || n.getAttribute('title'))) changed = true;
     });
     if (changed) save('phdl_catnames', catNames);
+    return changed;
+  }
+  var catFetchBusy = false;
+  function fetchAllCategories(force) {
+    if (catFetchBusy) return Promise.resolve(false);
+    var at = load('phdl_catnames_at', 0) || 0;
+    var count = Object.keys(catNames).length;
+    if (!force && count >= 100 && Date.now() - at < 7 * 24 * 3600 * 1000) {
+      return Promise.resolve(false);
+    }
+    catFetchBusy = true;
+    var changed = false;
+    var jobs = [];
+    /* 官方分类表：id + 英文名，全量 */
+    jobs.push(fetchText(location.origin + '/webmasters/categories').then(function (t) {
+      var d = JSON.parse(t);
+      var list = (d && (d.categories || d.data)) || [];
+      list.forEach(function (c) {
+        if (c && addCatName(c.id, c.category || c.name)) changed = true;
+      });
+    }).catch(function () {}));
+    /* 分类页：页面语言（中文）名，覆盖英文名 */
+    jobs.push(fetchText(location.origin + '/categories').then(function (html) {
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      $$('a[href*="c="]', doc).forEach(function (a) {
+        var m = (a.getAttribute('href') || '').match(/[?&]c=(\d+)/);
+        if (!m) return;
+        var img = a.querySelector && a.querySelector('img');
+        var name = a.getAttribute('alt') || a.getAttribute('title') ||
+          (img && img.getAttribute('alt')) || a.textContent || '';
+        if (addCatName(m[1], name, /[\u4e00-\u9fff]/.test(name))) changed = true;
+      });
+    }).catch(function () {}));
+    return Promise.all(jobs).then(function () {
+      catFetchBusy = false;
+      if (changed) save('phdl_catnames', catNames);
+      save('phdl_catnames_at', Date.now());
+      if (changed && panel && panel.isConnected) openSettings();
+      return changed;
+    });
   }
 
   /* ---------- 分类判定（后台查视频页分类 chip） ---------- */
@@ -743,15 +930,45 @@
   }
   function ensureBar(info, verdict) {
     var card = info.card;
-    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
-    var old = $('.phdl-bar', card);
-    if (old) old.remove();
-    $$('.phdl-badge', card).forEach(function (n) { n.remove(); });
     verdict = verdict || dupVerdict(info);
     var done = doneSet.has(info.key) || verdict.level === 'strong';
     var suspect = !done && verdict.level === 'suspect';
     var pending = inList(pendingAuthors, info.author);
-    var badgeTop = 6;
+    // 封面条挂在封面图所在的容器上，不挂整张卡片底部：
+    // 卡片含标题/作者时条会沉到标题下面，看着就像没出现
+    var img = $('img, video', card);
+    var wrap = card;
+    if (img && img.parentElement && img.parentElement !== card &&
+        card.contains(img.parentElement)) wrap = img.parentElement;
+    if (getComputedStyle(wrap).position === 'static') wrap.style.position = 'relative';
+    var sig = [done ? 1 : 0, suspect ? 1 : 0, pending ? 1 : 0,
+      inList(blockedAuthors, info.author) ? 1 : 0,
+      inList(hiddenAuthors, info.author) ? 1 : 0,
+      info.author ? info.author.slug : ''].join('|');
+    // 贴封面图底部：按图在容器里的实际位置算偏移，
+    // 容器下面还有标题时条往上抬，不压标题（用户截图纠正）
+    function stickToThumb(bar, badges) {
+      if (!img || !bar) return;
+      try {
+        var ir = img.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+        if (!ir.height || !wr.height) return;
+        bar.style.bottom = Math.max(0, wr.bottom - ir.bottom) + 'px';
+        bar.style.left = Math.max(0, ir.left - wr.left) + 'px';
+        bar.style.right = Math.max(0, wr.right - ir.right) + 'px';
+        (badges || []).forEach(function (b, i) {
+          b.style.top = Math.max(0, ir.top - wr.top) + 6 + i * 26 + 'px';
+          b.style.left = Math.max(0, ir.left - wr.left) + 6 + 'px';
+        });
+      } catch (e) {}
+    }
+    var old = $('.phdl-bar', card);
+    if (old && old.dataset.sig === sig && old.parentElement === wrap) {
+      stickToThumb(old, $$('.phdl-badge', card));
+      return;
+    }
+    if (old) old.remove();
+    $$('.phdl-badge', card).forEach(function (n) { n.remove(); });
+    var badgeTop = 6, badges = [];
     function addBadge(text, bg, title) {
       var badge = el('div',
         'position:absolute;top:' + badgeTop + 'px;left:6px;z-index:6;' +
@@ -759,7 +976,8 @@
         'color:#000;background:' + bg, text);
       badge.className = 'phdl-badge';
       if (title) badge.title = title;
-      card.appendChild(badge);
+      wrap.appendChild(badge);
+      badges.push(badge);
       badgeTop += 26;
     }
     if (done) {
@@ -788,7 +1006,13 @@
     bar.appendChild(barBtn('⬇', '下载', false, function () {
       sendToSuibo([itemOf(info)]);
     }));
-    card.appendChild(bar);
+    bar.dataset.sig = sig;
+    wrap.appendChild(bar);
+    stickToThumb(bar, badges);
+    if (img && img.tagName === 'IMG' && !img.dataset.phdlStick) {
+      img.dataset.phdlStick = '1';
+      img.addEventListener('load', function () { scheduleApply(); });
+    }
   }
 
   function toggleAuthor(kind, author) {
@@ -834,12 +1058,159 @@
     saveLists(); applyBlocking();
   }
 
+
+  /* ---------- 广告屏蔽 / 短片 / 空区收起 ---------- */
+  // 之前脚本完全没拦广告：截图里 ourdream.ai 视频广告、去广告灰块都在。
+  // 原则照 XVideos 版：装着真视频卡片（viewkey 链接）的容器不整藏，
+  // 只藏里面单个广告节点，免得把推荐区整块藏成空白。
+  function ensureHideCss() {
+    if (document.getElementById('phdl-hide-css')) return;
+    var st = document.createElement('style');
+    st.id = 'phdl-hide-css';
+    st.textContent = '[data-phdl-ad-hidden],[data-phdl-shorts-hidden],' +
+      '[data-phdl-empty-hidden]{display:none !important}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  function hasViewkey(elm) {
+    return !!(elm.querySelector && elm.querySelector('a[href*="viewkey="]'));
+  }
+  function hostOf(url) {
+    try { return new URL(url, location.href).hostname.toLowerCase(); }
+    catch (e) { return ''; }
+  }
+  function isOwnHost(host) {
+    return !host || /(^|\.)pornhub\.com$/.test(host) ||
+      host.indexOf('google.') !== -1 || host.indexOf('hcaptcha') !== -1 ||
+      host.indexOf('cloudflare') !== -1 || host.indexOf('gstatic') !== -1;
+  }
+  var AD_TOKEN = /(^|[-_\s])(ad|ads|advert|advertisement|banner|promo|sponsored|popup|popunder|exo|juicyads|trafficjunky)([-_\s]|$)/i;
+  // 从广告标记往上找要藏的块：不含真视频、链接不多、不是页头页脚正文
+  function adBlockOf(elm) {
+    var best = elm, node = elm;
+    for (var i = 0; i < 6 && node.parentElement; i++) {
+      node = node.parentElement;
+      if (node === document.body || /^(HEADER|NAV|MAIN|FOOTER)$/.test(node.tagName)) break;
+      if (hasViewkey(node)) break;
+      if (node.querySelectorAll('a[href]').length > 6) break;
+      if ((node.textContent || '').length > 400) break;
+      best = node;
+    }
+    return best;
+  }
+  function hideAds() {
+    ensureHideCss();
+    $$('[data-phdl-ad-hidden]').forEach(function (n) {
+      delete n.dataset.phdlAdHidden;
+    });
+    function mark(elm) {
+      if (!elm || elm === document.body) return;
+      if (hasViewkey(elm)) return;
+      elm.dataset.phdlAdHidden = '1';
+    }
+    // 1) 外站 iframe 基本都是广告
+    $$('iframe[src]').forEach(function (f) {
+      if (!isOwnHost(hostOf(f.getAttribute('src')))) mark(adBlockOf(f));
+    });
+    // 2) id/class 带广告字样的容器（不含真视频才藏）
+    $$('div[id], div[class], section[id], section[class], aside[id], aside[class]')
+      .forEach(function (elm) {
+        if (elm.closest('[class*="phdl-"]')) return;
+        var name = (elm.id || '') + ' ' +
+          (typeof elm.className === 'string' ? elm.className : '');
+        if (AD_TOKEN.test(name)) mark(elm);
+      });
+    // 3) 「Ad - 00:15」视频广告浮标 / 「去广告」按钮所在的块
+    $$('span, div, a, button').forEach(function (n) {
+      if (n.children.length) return;
+      var t = (n.textContent || '').trim();
+      if (/^Ad\s*[-·]/i.test(t) || t === '去广告' || /^remove ads$/i.test(t)) {
+        mark(adBlockOf(n));
+      }
+    });
+    // 4) 指向外站的推广链接（ourdream.ai 这类），连块一起藏；
+    //    页脚普通外链链接太多，adBlockOf 会在链接数上停住
+    $$('a[href]').forEach(function (a) {
+      if (a.closest('[class*="phdl-"]')) return;
+      var host = hostOf(a.getAttribute('href'));
+      if (host && !isOwnHost(host) && (a.querySelector('img, video') ||
+          AD_TOKEN.test((a.id || '') + ' ' +
+            (typeof a.className === 'string' ? a.className : '')))) {
+        mark(adBlockOf(a));
+      }
+    });
+    // 5) 不在播放器里、旁边没有真视频链接的自动播放视频 = 视频广告
+    if (!isVideoPage) {
+      $$('video').forEach(function (v) {
+        var block = adBlockOf(v);
+        if (!hasViewkey(block)) mark(block);
+      });
+    }
+  }
+  // 短片区：标题「短片/Shorties」所在的整块，或 /shorties/ 链接的卡片
+  function applyShorts() {
+    ensureHideCss();
+    $$('[data-phdl-shorts-hidden]').forEach(function (n) {
+      delete n.dataset.phdlShortsHidden;
+    });
+    if (!settings.hideShorts) return;
+    $$('h1, h2, h3, div, span, a').forEach(function (n) {
+      if (n.children.length > 2) return;
+      var t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!/^(短片|shorties|shorts)$/i.test(t)) return;
+      // 往上找装着标题+卡片、但不装其他大标题的块
+      var best = null, node = n;
+      for (var i = 0; i < 6 && node.parentElement; i++) {
+        node = node.parentElement;
+        if (node === document.body || /^(HEADER|NAV|MAIN|FOOTER)$/.test(node.tagName)) break;
+        var heads = $$('h1, h2', node).filter(function (h) {
+          return !/^(短片|shorties|shorts)$/i.test(
+            (h.textContent || '').replace(/\s+/g, ' ').trim());
+        });
+        if (heads.length) break;
+        if (hasViewkey(node) || node.querySelector('a[href*="/shorties/"]')) best = node;
+      }
+      if (best) best.dataset.phdlShortsHidden = '1';
+    });
+    $$('a[href*="/shorties/"]').forEach(function (a) {
+      var card = cardContainer(a);
+      if (card && card !== document.body) card.dataset.phdlShortsHidden = '1';
+    });
+  }
+  // 推荐区这类整块卡片都被屏蔽时，把整块收起，不留一大片空白
+  function collapseEmptySections(infos) {
+    $$('[data-phdl-empty-hidden]').forEach(function (n) {
+      delete n.dataset.phdlEmptyHidden;
+    });
+    var byAncestor = [];
+    infos.forEach(function (info) {
+      var node = info.card;
+      for (var i = 0; i < 5 && node.parentElement; i++) {
+        node = node.parentElement;
+        if (node === document.body || /^(HEADER|NAV|MAIN|FOOTER)$/.test(node.tagName)) break;
+        var hit = null;
+        byAncestor.forEach(function (x) { if (x.node === node) hit = x; });
+        if (!hit) { hit = { node: node, total: 0, hidden: 0 }; byAncestor.push(hit); }
+        hit.total++;
+        if (info.card.style.display === 'none') hit.hidden++;
+      }
+    });
+    byAncestor.forEach(function (x) {
+      if (x.total >= 2 && x.hidden === x.total &&
+          x.node.querySelector('h1, h2, h3')) {
+        x.node.dataset.phdlEmptyHidden = '1';
+      }
+    });
+  }
+
   /* ---------- 屏蔽判定 ---------- */
   var blockedCount = 0;
   function applyBlocking() {
     discoverCategories();
+    safe(hideAds);
+    safe(applyShorts);
     blockedCount = 0;
-    allCards().forEach(function (info) {
+    var infos = allCards();
+    infos.forEach(function (info) {
       safe(function () {
         var hide = false;
         var verdict = dupVerdict(info); // 强命中会在这里学 viewkey
@@ -862,11 +1233,13 @@
         info.card.style.display = hide ? 'none' : '';
         if (hide) blockedCount++;
         else {
+          forceThumbs(info.card);
           ensureBar(info, verdict);
           if (!done) queueHashCheck(info);
         }
       });
     });
+    safe(function () { collapseEmptySections(infos); });
     updateFloatBtn();
   }
 
@@ -1030,31 +1403,70 @@
 
   function openSettings() {
     discoverCategories();
+    fetchAllCategories(false);
     var head = el('div', 'display:flex;align-items:center;gap:10px');
     head.appendChild(el('div', 'font-size:17px;font-weight:800;flex:1',
       '屏蔽设置（已屏蔽 ' + blockedCount + '）'));
     head.appendChild(chip('关闭', false, closePanel));
     var body = el('div', 'overflow-y:auto;-webkit-overflow-scrolling:touch');
-    body.appendChild(sectionTitle('屏蔽分类'));
-    var catRow = el('div', 'display:flex;gap:8px;flex-wrap:wrap');
-    var ids = Object.keys(catNames);
-    if (!ids.length) {
-      catRow.appendChild(el('span', 'color:#888', '先打开一个视频页或分类页，这里会出现分类'));
-    }
-    ids.sort(function (a, b) { return catNames[a].localeCompare(catNames[b]); })
-      .forEach(function (id) {
+    body.appendChild(sectionTitle('屏蔽分类（共 ' + Object.keys(catNames).length +
+      ' 个，已选 ' + settings.cats.length + ' 个）'));
+    var catSearch = el('input',
+      'width:100%;box-sizing:border-box;background:#222;color:#fff;border:1px solid #444;' +
+      'border-radius:99px;padding:9px 14px;font:13px sans-serif;outline:none;margin-bottom:8px');
+    catSearch.type = 'search';
+    catSearch.placeholder = '搜分类，中英文都能搜';
+    catSearch.value = settings._catQuery || '';
+    body.appendChild(catSearch);
+    var catRow = el('div',
+      'display:flex;gap:8px;flex-wrap:wrap;max-height:38vh;overflow-y:auto;' +
+      '-webkit-overflow-scrolling:touch;padding:2px');
+    function renderCats() {
+      catRow.innerHTML = '';
+      var q = (catSearch.value || '').trim().toLowerCase();
+      var ids = Object.keys(catNames).filter(function (id) {
+        return !q || catNames[id].toLowerCase().indexOf(q) >= 0 || id === q;
+      });
+      ids.sort(function (a, b) {
+        var sa = settings.cats.indexOf(a) >= 0 ? 0 : 1;
+        var sb = settings.cats.indexOf(b) >= 0 ? 0 : 1;
+        if (sa !== sb) return sa - sb;
+        return catNames[a].localeCompare(catNames[b], 'zh');
+      });
+      if (!ids.length) {
+        catRow.appendChild(el('span', 'color:#888',
+          q ? '没这个分类' : '分类加载中，稍等再打开'));
+      }
+      ids.forEach(function (id) {
         catRow.appendChild(chip(catNames[id], settings.cats.indexOf(id) >= 0, function () {
           var i = settings.cats.indexOf(id);
           if (i >= 0) settings.cats.splice(i, 1); else settings.cats.push(id);
+          settings._catQuery = catSearch.value;
           saveSettings(); applyBlocking(); openSettings();
         }));
       });
+    }
+    catSearch.addEventListener('input', renderCats);
+    renderCats();
     body.appendChild(catRow);
+    var catBtns = el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px');
+    catBtns.appendChild(chip('重新拉全部分类', false, function () {
+      fetchAllCategories(true).then(function () { openSettings(); });
+    }));
+    if (settings.cats.length) {
+      catBtns.appendChild(chip('清空已选分类', false, function () {
+        settings.cats = []; saveSettings(); applyBlocking(); openSettings();
+      }));
+    }
+    body.appendChild(catBtns);
 
     body.appendChild(sectionTitle('开关'));
     var sw = el('div', 'display:flex;gap:8px;flex-wrap:wrap');
     sw.appendChild(chip('隐藏已下载', settings.hideDone, function () {
       settings.hideDone = !settings.hideDone; saveSettings(); applyBlocking(); openSettings();
+    }));
+    sw.appendChild(chip('隐藏短片', settings.hideShorts, function () {
+      settings.hideShorts = !settings.hideShorts; saveSettings(); applyBlocking(); openSettings();
     }));
     body.appendChild(sw);
     body.appendChild(qualityRow());
@@ -1286,7 +1698,8 @@
     if (!floatBtn || !floatBtn.isConnected) {
       floatBtn = mkFloat('', 76, openSettings);
     }
-    floatBtn.textContent = '屏蔽设置（已屏蔽 ' + blockedCount + '）';
+    var floatText = '屏蔽设置（已屏蔽 ' + blockedCount + '）';
+    if (floatBtn.textContent !== floatText) floatBtn.textContent = floatText;
     if (isAuthorPage && (!authorBtn || !authorBtn.isConnected)) {
       authorBtn = mkFloat('⬇ 下载作者全部视频', 132, scanAuthor);
     }
@@ -1321,10 +1734,12 @@
   }
   function start() {
     safe(applyBlocking);
+    setTimeout(function () { safe(function () { fetchAllCategories(false); }); }, 1500);
     var mo = new MutationObserver(function (muts) {
       var ours = muts.every(function (m) {
         return m.target && m.target.closest &&
-          (m.target.closest('.phdl-bar') || m.target.closest('.phdl-badge'));
+          m.target.closest('.phdl-bar, .phdl-badge, #phdl-toast') ||
+          (m.target && m.target.id === 'phdl-toast');
       });
       if (!ours) scheduleApply();
     });
