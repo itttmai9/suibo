@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.4
+// @version      0.2.5
 // @description  批量/单个下载转随播；分类全量自动识别/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片开关；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -174,7 +174,7 @@
    *   4 大小 + 时长（卡片/批量面板有大小或预估时才用；没有就只留函数）
    *   5 封面 dHash 汉明距离<=8，且时长±5 秒或标题词集>=0.5
    * 只沾边（标题像但时长对不上、封面像但没旁证等）判疑似：橙标不隐藏，
-   * 下载时要确认；强命中绿标 + 隐藏（作者主页只标不藏，和原来一致），
+   * 下载时要确认；强命中绿标 + 隐藏（作者主页也一样藏，用户要求），
    * 并把 viewkey 学进 phdl_done_all。作者相同本身永远不算重复，
    * 作者的新视频照常显示。 */
   function normText(s) {
@@ -1370,19 +1370,19 @@
         info._dup = verdict;
         var done = doneSet.has(info.key) || verdict.level === 'strong';
         var pending = inList(pendingAuthors, info.author);
-        if (!isAuthorPage) {
-          if (pending && !done) {
-            hide = !!settings.hidePending;
-          } else if (inList(blockedAuthors, info.author)) hide = true;
-          else if (inList(hiddenAuthors, info.author) && !settings.showHidden) hide = true;
-          else if (done && settings.hideDone) hide = true;
-          else if (settings.cats.length) {
-            var cats = catCache[info.key];
-            if (cats) hide = cats.some(function (c) { return settings.cats.indexOf(c) >= 0; });
-            else queueCatCheck(info);
-          }
+        // 作者主页也屏蔽（用户要求：有些作者一集一个女配，
+        // 进主页也要按分类/作者过滤），不再整页豁免
+        if (pending && !done) {
+          hide = !!settings.hidePending;
+        } else if (inList(blockedAuthors, info.author)) hide = true;
+        else if (inList(hiddenAuthors, info.author) && !settings.showHidden) hide = true;
+        else if (done && settings.hideDone) hide = true;
+        else if (settings.cats.length) {
+          var cats = catCache[info.key];
+          if (cats) hide = cats.some(function (c) { return settings.cats.indexOf(c) >= 0; });
+          else queueCatCheck(info);
         }
-        // 疑似重复不隐藏；强命中按上面的 done 规则隐藏（作者主页只标不藏）
+        // 疑似重复不隐藏；强命中按上面的 done 规则隐藏（作者主页也藏）
         // 只在变化时写 display，反复写会逼排版闪烁
         var wantDisplay = hide ? 'none' : '';
         if (info.card.style.display !== wantDisplay) {
@@ -1745,8 +1745,13 @@
       'padding:7px;text-align:center');
     recentInput.type = 'number'; recentInput.value = '10';
     var list = el('div',
-      'flex:1 1 0;min-height:35vh;overflow-y:auto;display:grid;' +
-      'grid-template-columns:1fr 1fr;gap:10px;margin-top:10px');
+      // 行高必须给下限：不给的话 180 张卡会被网格硬塞进面板高度里，
+      // 每张压成一条橙线（真机截图）。align-content:start 让卡片
+      // 按正常高度往下排、列表内部滚动，不许压缩行高
+      'flex:1 1 auto;min-height:35vh;overflow-y:auto;display:grid;' +
+      'grid-template-columns:1fr 1fr;grid-auto-rows:minmax(150px,max-content);' +
+      'align-content:start;gap:10px;margin-top:10px;' +
+      '-webkit-overflow-scrolling:touch');
     var countLine = el('div', 'margin-top:8px;color:#ffb84d');
     function refresh() {
       countLine.textContent = '已选 ' + selected.size + ' / ' + all.length + ' 个';
@@ -1759,10 +1764,12 @@
     }
     all.forEach(function (v, i) {
       var card = el('div',
-        'border:2px solid #333;border-radius:14px;overflow:hidden;background:#1a1a1a;cursor:pointer');
+        'border:2px solid #333;border-radius:14px;overflow:hidden;background:#1a1a1a;' +
+        'cursor:pointer;display:flex;flex-direction:column;min-height:150px;' +
+        'box-sizing:border-box');
       card.className = 'phdl-batch-card';
       card.dataset.key = v.key;
-      var cover = el('div', 'position:relative;aspect-ratio:16/9;background:#000');
+      var cover = el('div', 'position:relative;aspect-ratio:16/9;background:#000;flex:0 0 auto;width:100%');
       if (v.thumb) {
         var img = el('img', 'width:100%;height:100%;object-fit:cover;display:block');
         img.src = v.thumb; img.loading = 'lazy';
@@ -1795,7 +1802,8 @@
       }
       card.appendChild(cover);
       card.appendChild(el('div',
-        'padding:8px;font-size:12px;line-height:1.35;max-height:34px;overflow:hidden', v.title));
+        'padding:8px;font-size:12px;line-height:1.35;height:34px;flex:0 0 auto;' +
+        'box-sizing:content-box;overflow:hidden', v.title));
       card.onclick = function () {
         if (selected.has(v.key)) selected.delete(v.key); else selected.add(v.key);
         refresh();
