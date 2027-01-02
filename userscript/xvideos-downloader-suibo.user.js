@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.78
-// @description  批量/单个下载转随播（批量可忽略几年前的旧视频）；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
+// @version      3.9.79
+// @description  批量/单个下载转随播（批量可忽略几年前的旧视频）；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、跨站多重重复检测/已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
@@ -1062,23 +1062,39 @@
         if (!authorName) authorName = author.slug;
       }
       var pageUrl = normalizeVideoUrl(videoUrl);
-      // 随播同步的已下载名单：作者+标题命中文件名匹配键就先学到
-      // 这张卡的视频 id，下面的已下载标/隐藏已下载同一次判定就生效
+      var vidNow = videoIdFromHref(videoUrl);
+      // 多重重复检测（链接/作者+标题/标题+时长/封面，批量面板另加
+      // 大小+时长）：强命中先学到这张卡的 id，下面的已下载标/
+      // 隐藏已下载同一次判定就生效；封面哈希是异步算的，算完会
+      // 再重判一次。作者新视频没命中就正常显示，不受影响。
+      var dupVerdictNow = { strong: false, suspect: false, reasons: [] };
       safe(function () {
-        learnSyncDone(authorSlug, authorName, videoTitle,
-          videoIdFromHref(videoUrl));
-      }, 'syncDone');
+        dupVerdictNow = duplicateVerdict({
+          id: vidNow, url: pageUrl, authorSlug: authorSlug,
+          authorName: authorName, title: videoTitle,
+          duration: cardDurationSeconds(block, text),
+          thumb: coverThumbUrl(block)
+        }, {
+          learn: true,
+          asyncKey: 'card:' + vidNow,
+          onAsync: function () { applyBlocking(); }
+        });
+      }, 'dupVerdict');
       safe(function () {
         addCoverBar(block, authorSlug, authorName, pageUrl, videoTitle);
       }, 'coverBar');
-      var vidNow = videoIdFromHref(videoUrl);
       var isWatchedNow = watched.has(vidNow);
-      var isDoneNow = downloaded.has(vidNow);
-      // 待下：作者被标待下且这条还没下过才露；已下载标优先，
+      var isDoneNow = downloaded.has(vidNow) || dupVerdictNow.strong;
+      // 只有封面像、时长和标题都对不上：疑似重复，橙标提醒但不隐藏
+      var isSuspectNow = !isDoneNow && dupVerdictNow.suspect;
+      block.dataset.xvDup = isDoneNow ? 'strong'
+        : (isSuspectNow ? 'suspect' : '');
+      block.dataset.xvDupReason = (dupVerdictNow.reasons || []).join('、');
+      // 待下：作者被标待下且这条还没下过才露；已下载/疑似标优先，
       // 下过的不再显示待下（关了已下载开关也一样）
       var isPendingAuthorNow =
         authorKeyHit(pendingAuthorKeys, authorSlug, authorName, true);
-      var isPendingNow = !isDoneNow && isPendingAuthorNow;
+      var isPendingNow = !isDoneNow && !isSuspectNow && isPendingAuthorNow;
       var isHiddenAuthorNow =
         authorKeyHit(hiddenAuthorKeys, authorSlug, authorName);
       // 豁免只对分类/标签/筛选：待下作者没下过的、看过的视频不被
@@ -1090,6 +1106,7 @@
       }, 'watchedBadge');
       safe(function () {
         markDownloadedBadge(block, settings.downloadedMark && isDoneNow);
+        markSuspectBadge(block, !!isSuspectNow);
         markPendingBadge(block, !!isPendingNow);
       }, 'downloadedBadge');
       safe(function () { highlightKeyword(block, videoTitle); }, 'highlight');
@@ -1128,7 +1145,7 @@
       // 没下过不在已下载记录里，正常显示；作者主页豁免（author 放行，
       // 这里也显式跳过）。下完 markDownloaded 会重判，卡片随即消失。
       if ((!isBlockedKind(kind) || isExemptibleKind(kind)) && settings.hideDownloaded && !author &&
-          downloaded.has(videoIdFromHref(videoUrl))) kind = 'downloaded';
+          isDoneNow) kind = 'downloaded';
       if (!isBlockedKind(kind) && !author && !exemptShow &&
           (settings.showHiddenAuthors || !isHiddenAuthorNow) &&
           (blockedCats.size || settings.blockCensored)) {
@@ -1160,7 +1177,10 @@
       // 已下过的不再强豁免、回到普通规则（隐藏已下载照常）；点一键显示恢复。
       if (settings.hidePending) {
         if (isPendingNow) kind = 'pending';
-      } else if (isPendingAuthorNow) kind = null;
+      } else if (isPendingAuthorNow &&
+          !(settings.hideDownloaded && isDoneNow && !author)) kind = null;
+      // 强命中重复 + 开了隐藏已下载：待下作者也不放行，照常藏掉；
+      // 疑似重复不隐藏，仍按待下作者的放行规则正常显示
       // 隐藏作者（不讨厌、只是主页不看）：和屏蔽作者分开名单，
       // 默认主页/列表不显示，一键显示后露出来（名单不动）；
       // 作者主页整页豁免、单条手动恢复优先，见下面两行
@@ -1761,7 +1781,13 @@
         nodes.push(btnRow([
           mkBtn('一键下载全部（' + list.length + ' 个）', BTN, function () {
             if (!confirm('把这 ' + list.length + ' 个视频全部加入下载队列？')) return;
-            list.forEach(function (v) { enqueueDownload(v.url, v.title); });
+            // 强命中整批跳过、疑似整批确认一次，不逐个弹窗
+            dupDownloadGateBatch(list.map(function (v) {
+              return { url: v.url, title: v.title, _v: v };
+            })).forEach(function (c) {
+              enqueueDownload(c._v.url, c._v.title, null,
+                { prechecked: true });
+            });
           })
         ]));
       }
@@ -3088,7 +3114,10 @@
         });
       host.appendChild(favVideoBtn);
       var dlBtn = coverButton('⬇ 下载', 'bottom:6px;right:6px', function (b) {
-        enqueueDownload(videoUrl, title, b);
+        enqueueDownload(videoUrl, title, b, {
+          authorSlug: slug, authorName: name,
+          duration: cardDurationSeconds(block), thumb: coverThumbUrl(block)
+        });
       });
       host.appendChild(dlBtn);
     }
@@ -3131,6 +3160,25 @@
       badge.className = 'xv-downloaded-badge';
       host.appendChild(badge);
     } else if (!downloaded && badge) {
+      badge.remove();
+    }
+  }
+
+  /* ---- 疑似重复标记（只有封面像，橙色；不隐藏，下载前先确认） ---- */
+  function markSuspectBadge(block, suspect) {
+    var badge = block.querySelector('.xv-suspect-badge');
+    if (suspect && !badge) {
+      var host = block.querySelector('.thumb-inside, .thumb') || block;
+      if (window.getComputedStyle(host).position === 'static') {
+        host.style.position = 'relative';
+      }
+      badge = el('span', 'position:absolute;top:6px;left:6px;z-index:26;' +
+        'background:rgba(245,158,11,.95);color:#111;border-radius:999px;' +
+        'padding:2px 8px;font-size:11px;font-weight:700;pointer-events:none;' +
+        'white-space:nowrap', '疑似重复');
+      badge.className = 'xv-suspect-badge';
+      host.appendChild(badge);
+    } else if (!suspect && badge) {
       badge.remove();
     }
   }
@@ -3772,7 +3820,19 @@
     var node = document.getElementById('xv-queue-status');
     if (node) node.textContent = queueStatusText();
   }
-  function enqueueDownload(videoUrl, title, btn) {
+  function enqueueDownload(videoUrl, title, btn, meta) {
+    // 重复检测闸门：强命中跳过并提示，疑似重复先确认。
+    // meta 带作者/时长/封面时判得全；没带就靠链接+标题判。
+    // 批量入口已整批判过时传 meta.prechecked，别逐个弹窗。
+    if (!meta || !meta.prechecked) {
+      var cand = { url: videoUrl, title: title || '' };
+      if (meta) {
+        cand.id = meta.id; cand.authorSlug = meta.authorSlug;
+        cand.authorName = meta.authorName; cand.duration = meta.duration;
+        cand.thumb = meta.thumb; cand.coverHash = meta.coverHash;
+      }
+      if (!dupDownloadGateSingle(cand)) return;
+    }
     var vid = videoIdFromHref(videoUrl) || videoUrl;
     var dup = queueCurrentId === vid || downloadQueue.some(function (j) {
       return (videoIdFromHref(j.url) || j.url) === vid;
@@ -5401,7 +5461,10 @@
         showToast(nowFav ? '已收藏这个视频' : '已取消收藏');
       }, 'xv-cover-fav-video');
       item('⬇', '下载', function (b) {
-        enqueueDownload(videoUrl, title, b);
+        enqueueDownload(videoUrl, title, b, {
+          authorSlug: slug, authorName: name,
+          duration: cardDurationSeconds(block), thumb: coverThumbUrl(block)
+        });
       });
     }
     host.appendChild(bar);
@@ -5418,33 +5481,50 @@
     try { localStorage.setItem(doneKey(), JSON.stringify(Array.from(set))); } catch (e) {}
   }
 
-  // 随播同步过来的已下载名单（注入脚本前 App 放进 window.__suiboXvDone）：
-  // ids 是已完成下载任务 page 链接里的视频 id，直接合并进已下载记录；
-  // keys 是扫 Download/随播 文件名（作者 - 标题）生成的「作者|标题」
-  // 匹配键，卡片作者+标题命中时学到这张卡的 id 并合并，之后靠 id 认。
-  // 没在随播里跑（油猴版）时没有这个变量，整段自动跳过。
+  // 随播同步过来的已下载名单（注入脚本前 App 放进页面）：
+  // 新版 window.__suiboDone = { v:2, items:[{id/page/url, author, title,
+  //   duration(秒), size(字节), coverHash/dHash, source}], ids?, keys? }，
+  //   items 是全部已下载成品（含在别的网站下的），供多重重复检测；
+  // 旧版 window.__suiboXvDone = { ids, keys }：ids 是已完成任务 page
+  //   链接里的视频 id，keys 是扫 Download/随播 文件名生成的「作者|标题」
+  //   匹配键。两份都在时合并（新版为主、旧版补 ids/keys），只有旧版
+  //   时照旧工作。没在随播里跑（油猴版）时都没有，整段自动跳过。
   var suiboSyncCache; // undefined=还没读，null=没有同步数据
   function suiboSync() {
     if (suiboSyncCache !== undefined) return suiboSyncCache;
-    var data = null;
+    var datas = [];
     try {
       var w = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
-      data = w.__suiboXvDone || window.__suiboXvDone || null;
+      var v2 = w.__suiboDone || window.__suiboDone || null;
+      var old = w.__suiboXvDone || window.__suiboXvDone || null;
+      if (v2 && typeof v2 === 'object') datas.push(v2);
+      if (old && typeof old === 'object' && old !== v2) datas.push(old);
     } catch (e) {}
-    if (!data || typeof data !== 'object') { suiboSyncCache = null; return null; }
+    if (!datas.length) { suiboSyncCache = null; return null; }
     var byAuthor = new Map();
-    (Array.isArray(data.keys) ? data.keys : []).forEach(function (k) {
-      if (typeof k !== 'string') return;
-      var bar = k.indexOf('|');
-      if (bar <= 0 || bar === k.length - 1) return;
-      var a = k.slice(0, bar), t = k.slice(bar + 1);
-      if (!byAuthor.has(a)) byAuthor.set(a, new Set());
-      byAuthor.get(a).add(t);
+    var ids = [];
+    var items = [];
+    datas.forEach(function (data) {
+      // 直接给数组时：对象数组当 items，字符串数组当 ids
+      var rawItems = Array.isArray(data) ? data
+        : (Array.isArray(data.items) ? data.items : []);
+      rawItems.forEach(function (it) {
+        if (it && typeof it === 'object') items.push(it);
+        else if (it != null && it !== '') ids.push(it);
+      });
+      (Array.isArray(data.ids) ? data.ids : []).forEach(function (id) {
+        if (id != null && id !== '') ids.push(id);
+      });
+      (Array.isArray(data.keys) ? data.keys : []).forEach(function (k) {
+        if (typeof k !== 'string') return;
+        var bar = k.indexOf('|');
+        if (bar <= 0 || bar === k.length - 1) return;
+        var a = k.slice(0, bar), t = k.slice(bar + 1);
+        if (!byAuthor.has(a)) byAuthor.set(a, new Set());
+        byAuthor.get(a).add(t);
+      });
     });
-    suiboSyncCache = {
-      ids: Array.isArray(data.ids) ? data.ids : [],
-      byAuthor: byAuthor
-    };
+    suiboSyncCache = { ids: ids, byAuthor: byAuthor, items: items };
     return suiboSyncCache;
   }
   // 归一化必须和随播 XvDoneSync.kt 的 normSyncText 一模一样：
@@ -5489,6 +5569,596 @@
     if (changed) saveGlobalDone();
     return true;
   }
+
+  /* ---- 跨站多重重复检测 ----
+     随播 v2 名单 items 里是在任何网站下好的成品（比如在 Pornhub
+     下的），拿它和当前 XVideos 卡片比五重，任一强命中就算已下载：
+       1 链接 ID 相同
+       2 作者 + 标题归一相同
+       3 标题 + 时长：时长差 <=3 秒或 1%，且标题归一相同或
+         词集 Jaccard >= 0.85
+       4 大小 + 时长（仅批量面板）：面板预估大小区间和成品大小
+         重叠，且时长差 <=3 秒
+       5 封面 dHash：卡片封面画到 9x8 灰度算 64 位 dHash，汉明
+         距离 <=8，且时长差 <=5 秒或标题词集 Jaccard >= 0.5
+     只有封面像、时长和标题都对不上 = 疑似重复（橙标、不隐藏、
+     下载前确认），不学 ID。强命中学 ID 存 xvdl_done_all，之后
+     靠 ID 直接认。作者新视频没命中就正常显示。 */
+  function dupStripTitleNoise(s) {
+    return String(s || '')
+      .replace(/\.(mp4|mkv|webm|mov|m4v|avi|flv|wmv|mpg|mpeg|ts|3gp)$/i, '')
+      .replace(/\s*[-|]\s*(xvideos(\.com)?|pornhub(\.com)?)\s*$/i, '')
+      .replace(/\b(2160|1440|1080|720|540|480|360|240)p\b/gi, ' ')
+      .replace(/\b(hd|fhd|uhd|4k)\b/gi, ' ')
+      .trim();
+  }
+  function dupTitleNorm(title) {
+    return normSyncText(dupStripTitleNoise(title));
+  }
+  var DUP_TOKEN_NOISE = {
+    hd: 1, fhd: 1, uhd: 1, '4k': 1, mp4: 1, xvideos: 1, pornhub: 1,
+    com: 1, www: 1, video: 1, '2160p': 1, '1440p': 1, '1080p': 1,
+    '720p': 1, '540p': 1, '480p': 1, '360p': 1, '240p': 1
+  };
+  function dupTitleTokens(title) {
+    var s = dupStripTitleNoise(title).toLowerCase().replace(/[_-]+/g, ' ');
+    var parts = s.match(/[a-z0-9\u00e0-\u024f\u0400-\u04ff]+|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g) || [];
+    var set = new Set();
+    parts.forEach(function (t) { if (!DUP_TOKEN_NOISE[t]) set.add(t); });
+    return set;
+  }
+  function dupJaccard(a, b) {
+    if (!a || !b || !a.size || !b.size) return 0;
+    var shared = 0;
+    a.forEach(function (t) { if (b.has(t)) shared++; });
+    return shared / (a.size + b.size - shared);
+  }
+  // 时长统一成秒：数字按秒，字符串认 1:02:03 / 12:34 / 12分钟34秒 /
+  // 12m34s / PT1H2M3S / 纯数字秒。认不出返回 0（不参与时长判定）。
+  function dupDurationSeconds(v) {
+    if (v == null || v === '') return 0;
+    if (typeof v === 'number') return v > 0 && isFinite(v) ? v : 0;
+    var s = String(v).trim();
+    if (!s) return 0;
+    var iso = s.match(/^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+    if (iso && (iso[1] || iso[2] || iso[3])) {
+      return (+(iso[1] || 0)) * 3600 + (+(iso[2] || 0)) * 60 + (+(iso[3] || 0));
+    }
+    var colon = s.match(/(?:^|\s)(\d+):([0-5]?\d)(?::([0-5]?\d))?(?=\s|$)/);
+    if (colon) {
+      return colon[3] != null
+        ? (+colon[1]) * 3600 + (+colon[2]) * 60 + (+colon[3])
+        : (+colon[1]) * 60 + (+colon[2]);
+    }
+    var h = s.match(/(\d+(?:\.\d+)?)\s*(?:小时|hours?|hrs?|h\b)/i);
+    var m = s.match(/(\d+(?:\.\d+)?)\s*(?:分钟|minutes?|mins?|m\b)/i);
+    var sec = s.match(/(\d+(?:\.\d+)?)\s*(?:秒钟?|seconds?|secs?|s\b)/i);
+    if (h || m || sec) {
+      return (h ? +h[1] * 3600 : 0) + (m ? +m[1] * 60 : 0) +
+        (sec ? +sec[1] : 0);
+    }
+    if (/^\d+(?:\.\d+)?$/.test(s)) return parseFloat(s);
+    return 0;
+  }
+  function dupPickDuration(o) {
+    if (!o) return 0;
+    var ms = o.durationMs != null ? o.durationMs
+      : (o.durationMillis != null ? o.durationMillis : o.duration_ms);
+    if (ms != null && +ms > 0) return +ms / 1000;
+    var fields = ['durationSec', 'durationSeconds', 'duration_sec',
+      'duration', 'dur', 'lengthSec', 'lengthSeconds', 'length', 'seconds'];
+    for (var i = 0; i < fields.length; i++) {
+      var d = dupDurationSeconds(o[fields[i]]);
+      if (d > 0) return d;
+    }
+    return 0;
+  }
+  // 大小统一成字节：数字按字节，字符串认 350 MB / 1.2 GB 等
+  function dupSizeBytes(v) {
+    if (v == null || v === '') return 0;
+    if (typeof v === 'number') return v > 0 && isFinite(v) ? v : 0;
+    var s = String(v).trim();
+    var m = s.match(/^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?$/i);
+    if (!m) return 0;
+    var mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824,
+      TB: 1099511627776, KIB: 1024, MIB: 1048576, GIB: 1073741824,
+      TIB: 1099511627776 }[(m[2] || 'B').toUpperCase()] || 1;
+    return parseFloat(m[1]) * mult;
+  }
+  function dupPickSize(o) {
+    if (!o) return 0;
+    var fields = ['size', 'sizeBytes', 'size_bytes', 'fileSize',
+      'file_size', 'bytes'];
+    for (var i = 0; i < fields.length; i++) {
+      var n = dupSizeBytes(o[fields[i]]);
+      if (n > 0) return n;
+    }
+    return 0;
+  }
+  // dHash 统一成 16 位小写 hex（64 位）：认 hex / 0x 前缀 / 64 位
+  // 二进制串 / 十进制串 / 8 字节数组 / 64 个 0-1 数组
+  function dupNormHash(v) {
+    if (v == null || v === '') return '';
+    if (Array.isArray(v)) {
+      if (v.length === 8) {
+        return v.map(function (b) {
+          return ('0' + (Number(b) & 255).toString(16)).slice(-2);
+        }).join('');
+      }
+      if (v.length === 64) {
+        var hex = '';
+        for (var i = 0; i < 64; i += 4) {
+          var nib = 0;
+          for (var j = 0; j < 4; j++) nib = nib * 2 + (v[i + j] ? 1 : 0);
+          hex += nib.toString(16);
+        }
+        return hex;
+      }
+      return '';
+    }
+    var s = String(v).trim().toLowerCase();
+    if (/^0x[0-9a-f]{1,16}$/.test(s)) {
+      return ('0000000000000000' + s.slice(2)).slice(-16);
+    }
+    if (/^[0-9a-f]{16}$/.test(s)) return s;
+    if (/^[01]{64}$/.test(s)) {
+      var out = '';
+      for (var k = 0; k < 64; k += 4) {
+        out += parseInt(s.slice(k, k + 4), 2).toString(16);
+      }
+      return out;
+    }
+    if (/^\d+$/.test(s) && typeof BigInt === 'function') {
+      try {
+        var h = BigInt(s).toString(16);
+        return h.length <= 16
+          ? ('0000000000000000' + h).slice(-16) : '';
+      } catch (e) { return ''; }
+    }
+    return '';
+  }
+  function dupPickHash(o) {
+    if (!o) return '';
+    var fields = ['coverHash', 'coverDHash', 'cover_dhash', 'dHash',
+      'dhash', 'thumbHash', 'thumbnailHash', 'hash'];
+    for (var i = 0; i < fields.length; i++) {
+      var h = dupNormHash(o[fields[i]]);
+      if (h) return h;
+    }
+    return '';
+  }
+  var DUP_POPCOUNT = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+  function dupHamming(a, b) {
+    if (!a || !b || a.length !== 16 || b.length !== 16) return 99;
+    var d = 0;
+    for (var i = 0; i < 16; i++) {
+      d += DUP_POPCOUNT[parseInt(a[i], 16) ^ parseInt(b[i], 16)];
+    }
+    return d;
+  }
+  function dupUrlHost(u) {
+    var m = String(u || '').match(/^https?:\/\/([^/?#]+)/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+  function dupIsXvideosUrl(u) {
+    var host = dupUrlHost(u);
+    if (host) return host === 'xvideos.com' || /\.xvideos\.com$/.test(host);
+    return /^\/?(video\.?[a-z0-9]+|prof-video-click\/)/i.test(String(u || ''));
+  }
+  // 一条已下载成品归一：字段名尽量多认，App 那边改名也不至于全瞎
+  function dupItemNorm(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var title = raw.title || raw.name || '';
+    var authorName = raw.author || raw.authorName || raw.uploader ||
+      raw.channel || raw.creator || raw.authorSlug || raw.uploaderSlug ||
+      raw.channelSlug || '';
+    var fileName = raw.fileName || raw.filename || raw.file || '';
+    if (!title && fileName) {
+      var base = String(fileName).replace(
+        /\.(mp4|mkv|webm|mov|m4v|avi|flv|wmv|mpg|mpeg|ts|3gp)$/i, '');
+      var parts = base.split(' - ').map(function (p) { return p.trim(); })
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        if (!authorName) authorName = parts[0];
+        var rest = parts.slice(1);
+        if (rest.length >= 2 && /^\d{1,4}$/.test(rest[0])) rest = rest.slice(1);
+        title = rest.join(' - ');
+      } else title = base;
+    }
+    var url = raw.url || raw.page || raw.pageUrl || raw.link ||
+      raw.sourceUrl || raw.href || raw.webUrl || '';
+    var source = String(raw.source || raw.site || raw.platform ||
+      raw.origin || '').toLowerCase();
+    var linkIds = new Set();
+    [raw.pageId, raw.videoId, raw.xvId].forEach(function (id) {
+      if (id != null && id !== '') linkIds.add(String(id));
+    });
+    if (url && dupIsXvideosUrl(url)) {
+      var fromUrl = videoIdFromHref(url);
+      if (fromUrl) linkIds.add(fromUrl);
+    }
+    // 裸 id 只在没标来源或来源是 XVideos 时认：别的站的数字 id
+    // 可能和 XVideos 的撞号，跨站靠作者/标题/时长/封面认，不靠 id
+    if (raw.id != null && raw.id !== '' &&
+        (!source || source.indexOf('xvideos') !== -1)) {
+      linkIds.add(String(raw.id));
+    }
+    return {
+      title: String(title || ''), authorName: String(authorName || ''),
+      authorNorm: normSyncText(authorName),
+      titleNorm: dupTitleNorm(title), tokens: dupTitleTokens(title),
+      duration: dupPickDuration(raw), size: dupPickSize(raw),
+      hash: dupPickHash(raw), url: String(url || ''), linkIds: linkIds
+    };
+  }
+  var dupIndexCache = null;
+  function dupIndex() {
+    if (dupIndexCache) return dupIndexCache;
+    var sync = suiboSync();
+    var items = [];
+    (sync && Array.isArray(sync.items) ? sync.items : []).forEach(
+      function (raw) {
+        var it = dupItemNorm(raw);
+        if (it) items.push(it);
+      });
+    var byLinkId = new Map(), byAuthorTitle = new Map(),
+      byTitle = new Map(), byToken = new Map(), byDuration = new Map(),
+      withHash = [];
+    var push = function (map, key, it) {
+      if (!key && key !== 0) return;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(it);
+    };
+    items.forEach(function (it) {
+      it.linkIds.forEach(function (id) { push(byLinkId, id, it); });
+      if (it.authorNorm && it.titleNorm) {
+        push(byAuthorTitle, it.authorNorm + '|' + it.titleNorm, it);
+      }
+      if (it.titleNorm) push(byTitle, it.titleNorm, it);
+      it.tokens.forEach(function (t) { push(byToken, t, it); });
+      if (it.duration > 0) push(byDuration, Math.floor(it.duration), it);
+      if (it.hash) withHash.push(it);
+    });
+    dupIndexCache = {
+      items: items, byLinkId: byLinkId, byAuthorTitle: byAuthorTitle,
+      byTitle: byTitle, byToken: byToken, byDuration: byDuration,
+      withHash: withHash
+    };
+    return dupIndexCache;
+  }
+
+  /* 封面 dHash：封面图画到 9x8，灰度后每行相邻像素左>右记 1，
+     行优先、第一位是最高位，输出 16 位 hex。随播那边算成品
+     封面哈希必须用同一套，不然汉明距离对不上。图片跨域读不到
+     像素（canvas 被污染）时返回空，这重自动跳过，不误判。 */
+  function coverDHashFromImage(img) {
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = 9; canvas.height = 8;
+      var ctx = canvas.getContext('2d', { willReadFrequently: true }) ||
+        canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(img, 0, 0, 9, 8);
+      var data = ctx.getImageData(0, 0, 9, 8).data;
+      var gray = [];
+      for (var i = 0; i < 72; i++) {
+        gray.push(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] +
+          0.114 * data[i * 4 + 2]);
+      }
+      var hex = '';
+      for (var y = 0; y < 8; y++) {
+        var byte = 0;
+        for (var x = 0; x < 8; x++) {
+          byte = byte * 2 + (gray[y * 9 + x] > gray[y * 9 + x + 1] ? 1 : 0);
+        }
+        hex += ('0' + byte.toString(16)).slice(-2);
+      }
+      return hex;
+    } catch (e) { return ''; }
+  }
+  var coverHashCache = new Map(); // thumb url -> hex 或 ''（算不了）
+  var coverHashPending = new Map(); // thumb url -> {callbacks:Map}
+  var coverHashQueue = [];
+  var coverHashRunning = 0;
+  function pumpCoverHashQueue() {
+    while (coverHashRunning < 4 && coverHashQueue.length) {
+      var url = coverHashQueue.shift();
+      coverHashRunning++;
+      (function (u) {
+        var finished = false;
+        var done = function (hash) {
+          if (finished) return;
+          finished = true;
+          coverHashRunning--;
+          coverHashCache.set(u, hash || '');
+          var pend = coverHashPending.get(u);
+          coverHashPending.delete(u);
+          if (pend) pend.callbacks.forEach(function (cb) {
+            try { cb(hash || ''); } catch (e) {}
+          });
+          pumpCoverHashQueue();
+        };
+        // 封面 CDN 不给跨域许可时 anonymous 加载会失败/canvas 读不到
+        // 像素，这时用 GM 请求把图拿成 blob 再算（blob 同源不污染）
+        var tryGmBlob = function () {
+          if (typeof GM_xmlhttpRequest !== 'function') { done(''); return; }
+          try {
+            GM_xmlhttpRequest({
+              method: 'GET', url: u, timeout: 8000, responseType: 'blob',
+              onload: function (res) {
+                if (!(res.status >= 200 && res.status < 300) || !res.response) {
+                  done(''); return;
+                }
+                var blob = res.response instanceof Blob
+                  ? res.response : new Blob([res.response]);
+                var objUrl = URL.createObjectURL(blob);
+                var img2 = new Image();
+                img2.onload = function () {
+                  var h = coverDHashFromImage(img2);
+                  URL.revokeObjectURL(objUrl);
+                  done(h);
+                };
+                img2.onerror = function () {
+                  URL.revokeObjectURL(objUrl);
+                  done('');
+                };
+                img2.src = objUrl;
+              },
+              onerror: function () { done(''); },
+              ontimeout: function () { done(''); }
+            });
+          } catch (e) { done(''); }
+        };
+        try {
+          var img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = function () {
+            var h = coverDHashFromImage(img);
+            if (h) done(h); else tryGmBlob();
+          };
+          img.onerror = tryGmBlob;
+          img.src = u;
+        } catch (e) { tryGmBlob(); }
+      })(url);
+    }
+  }
+  function queueCoverHash(url, asyncKey, onAsync) {
+    if (!url || coverHashCache.has(url)) return;
+    var pend = coverHashPending.get(url);
+    if (!pend) {
+      pend = { callbacks: new Map() };
+      coverHashPending.set(url, pend);
+      coverHashQueue.push(url);
+    }
+    if (onAsync) pend.callbacks.set(asyncKey || url, onAsync);
+    pumpCoverHashQueue();
+  }
+  function coverThumbUrl(block) {
+    if (!block || !block.querySelector) return '';
+    var img = block.querySelector('img');
+    if (!img) return '';
+    var src = img.getAttribute('data-src') || img.currentSrc ||
+      img.getAttribute('src') || '';
+    if (!src || /^data:/i.test(src)) return '';
+    if (src.indexOf('//') === 0) return 'https:' + src;
+    if (/^https?:/i.test(src)) return src;
+    try { return new URL(src, location.href).href; } catch (e) { return ''; }
+  }
+  function cardDurationSeconds(block, cachedText) {
+    if (block && block.querySelector) {
+      var durEl = block.querySelector('.duration');
+      if (durEl) {
+        var d = dupDurationSeconds(durEl.textContent.trim());
+        if (d > 0) return d;
+      }
+    }
+    var text = cachedText || (block && block.textContent) || '';
+    var m = String(text).match(/\b\d+:[0-5]\d(?::[0-5]\d)?\b/);
+    return m ? dupDurationSeconds(m[0]) : 0;
+  }
+
+  var dupVerdictCache = new Map();
+  // 判定一张卡/一个待下视频是不是已下载成品的重复。
+  // cand: {id, pageId, url/page, authorSlug, authorName/author, title,
+  //        duration(秒或时长串), thumb, coverHash}
+  // opts: {batch: 批量面板才判大小+时长, learn: 强命中学 ID,
+  //        asyncKey/onAsync: 封面哈希算完后回调重判}
+  function duplicateVerdict(cand, opts) {
+    opts = opts || {};
+    cand = cand || {};
+    var idx = dupIndex();
+    var url = cand.url || cand.page || cand.pageUrl || '';
+    var ids = [];
+    [cand.id, cand.pageId, videoIdFromHref(url)].forEach(function (id) {
+      if (id != null && id !== '' && ids.indexOf(String(id)) === -1) {
+        ids.push(String(id));
+      }
+    });
+    var title = cand.title || '';
+    var titleNorm = dupTitleNorm(title);
+    var tokens = dupTitleTokens(title);
+    var authors = [];
+    [cand.authorSlug, cand.authorName, cand.author].forEach(function (a) {
+      var n = normSyncText(a);
+      if (n && authors.indexOf(n) === -1) authors.push(n);
+    });
+    var duration = dupPickDuration(cand);
+    var thumb = cand.thumb || cand.thumbnail || cand.cover || '';
+    var hash = dupPickHash(cand) ||
+      (thumb && coverHashCache.has(thumb) ? coverHashCache.get(thumb) : '');
+    var doneSet = loadGlobalDone();
+    var cacheKey = [ids.join(','), authors.join(','), titleNorm,
+      Math.round(duration * 10), thumb, hash || (thumb ? 'pending' : ''),
+      ids.some(function (id) { return doneSet.has(id); }) ? 'done' : '',
+      opts.batch ? 'batch:' + qualityChoice() : 'card'].join('|');
+    var cached = dupVerdictCache.get(cacheKey);
+    if (cached) {
+      if (cached.strong && opts.learn) learnDupIds(ids);
+      return cached;
+    }
+    var strong = null; // {reason, item}
+    var suspect = null;
+    var hit = function (reason, item) {
+      if (!strong) strong = { reason: reason, item: item || null };
+    };
+    // 本地已下载记录 / 随播同步 id（学过的 ID 也在这里）
+    if (ids.some(function (id) { return doneSet.has(id); })) {
+      hit('已下载记录', null);
+    }
+    // 1 链接 ID
+    if (!strong) {
+      for (var i = 0; i < ids.length && !strong; i++) {
+        var byId = idx.byLinkId.get(ids[i]);
+        if (byId && byId.length) hit('链接相同', byId[0]);
+      }
+    }
+    // 2 作者 + 标题归一（v2 items + 旧 keys 文件名匹配键）
+    if (!strong && titleNorm) {
+      for (var a = 0; a < authors.length && !strong; a++) {
+        var byAT = idx.byAuthorTitle.get(authors[a] + '|' + titleNorm);
+        if (byAT && byAT.length) hit('作者和标题相同', byAT[0]);
+      }
+      if (!strong) {
+        var syncTitleNorm = normSyncText(title);
+        var rawAuthors = [cand.authorSlug, cand.authorName, cand.author];
+        for (var r = 0; r < rawAuthors.length && !strong; r++) {
+          if (rawAuthors[r] && syncKeyHit(rawAuthors[r], syncTitleNorm)) {
+            hit('作者和标题相同', null);
+          }
+        }
+      }
+    }
+    // 3 标题 + 时长（±3 秒或 1%；标题归一相同或词集 >=0.85）
+    if (!strong && duration > 0 && titleNorm) {
+      var durTol = function (other) {
+        return Math.max(3, 0.01 * Math.max(duration, other));
+      };
+      var exact = idx.byTitle.get(titleNorm) || [];
+      for (var e = 0; e < exact.length && !strong; e++) {
+        if (exact[e].duration > 0 &&
+            Math.abs(exact[e].duration - duration) <= durTol(exact[e].duration)) {
+          hit('标题和时长相同', exact[e]);
+        }
+      }
+      if (!strong && tokens.size) {
+        var sharedCount = new Map();
+        tokens.forEach(function (t) {
+          (idx.byToken.get(t) || []).forEach(function (it) {
+            sharedCount.set(it, (sharedCount.get(it) || 0) + 1);
+          });
+        });
+        sharedCount.forEach(function (shared, it) {
+          if (strong || !(it.duration > 0)) return;
+          if (Math.abs(it.duration - duration) > durTol(it.duration)) return;
+          var jac = shared / (tokens.size + it.tokens.size - shared);
+          if (jac >= 0.85) hit('标题和时长相同', it);
+        });
+      }
+    }
+    // 4 大小 + 时长（仅批量面板：预估区间与成品大小重叠，时长 ±3 秒）
+    if (!strong && opts.batch && duration > 0) {
+      var midMb = duration / 60 * qualityPerMinuteMb(qualityChoice());
+      var loBytes = midMb * 0.7 * 1048576;
+      var hiBytes = midMb * 1.3 * 1048576;
+      for (var b = Math.floor(duration) - 4;
+           b <= Math.floor(duration) + 4 && !strong; b++) {
+        (idx.byDuration.get(b) || []).forEach(function (it) {
+          if (strong || !(it.size > 0)) return;
+          if (Math.abs(it.duration - duration) <= 3 &&
+              it.size >= loBytes && it.size <= hiBytes) {
+            hit('大小和时长相同', it);
+          }
+        });
+      }
+    }
+    // 5 封面 dHash（汉明 <=8；时长 ±5 秒或标题词集 >=0.5 才算强，
+    //    都对不上只是疑似）
+    if (!strong && hash && idx.withHash.length) {
+      for (var h = 0; h < idx.withHash.length; h++) {
+        var item = idx.withHash[h];
+        if (dupHamming(hash, item.hash) > 8) continue;
+        var durOk = duration > 0 && item.duration > 0 &&
+          Math.abs(item.duration - duration) <= 5;
+        var titleOk = dupJaccard(tokens, item.tokens) >= 0.5;
+        if (durOk || titleOk) { hit('封面相同', item); break; }
+        if (!suspect) suspect = { reason: '封面相似', item: item };
+      }
+    }
+    // 封面哈希还没算：排队异步算，算完回调重判（强/疑似随即生效）
+    if (!strong && !hash && thumb && idx.withHash.length &&
+        !coverHashCache.has(thumb)) {
+      queueCoverHash(thumb, opts.asyncKey, opts.onAsync);
+    }
+    var verdict = {
+      strong: !!strong,
+      suspect: !strong && !!suspect,
+      reasons: strong ? [strong.reason]
+        : (suspect ? [suspect.reason] : []),
+      matchedTitle: (strong && strong.item && strong.item.title) ||
+        (suspect && suspect.item && suspect.item.title) || ''
+    };
+    if (dupVerdictCache.size > 2000) dupVerdictCache.clear();
+    dupVerdictCache.set(cacheKey, verdict);
+    if (verdict.strong && opts.learn) learnDupIds(ids);
+    return verdict;
+  }
+  function learnDupIds(ids) {
+    if (!ids || !ids.length) return;
+    var set = loadGlobalDone();
+    var changed = false;
+    ids.forEach(function (id) {
+      if (id != null && id !== '' && !set.has(String(id))) {
+        set.add(String(id)); changed = true;
+      }
+    });
+    if (changed) saveGlobalDone(); // 存 xvdl_done_all，不重判页面
+  }
+  // 下载点击闸门（单个）：强命中跳过并提示，疑似先确认
+  function dupDownloadGateSingle(cand, opts) {
+    var verdict = duplicateVerdict(cand, {
+      batch: !!(opts && opts.batch), learn: true
+    });
+    if (verdict.strong) {
+      showToast('已经下载过了，已跳过（' +
+        (verdict.reasons.join('、') || '重复') + '）');
+      return false;
+    }
+    if (verdict.suspect) {
+      return confirm('这个和已下载的封面很像，可能是重复的' +
+        (verdict.matchedTitle
+          ? '（已下载：' + verdict.matchedTitle + '）' : '') +
+        '。确定还要下载吗？');
+    }
+    return true;
+  }
+  // 下载点击闸门（整批）：强命中整批跳过并提示个数，疑似整批
+  // 确认一次；取消则跳过疑似、只下其余。返回放行的候选数组。
+  function dupDownloadGateBatch(cands, opts) {
+    var allowed = [], suspects = [], skipped = 0;
+    (cands || []).forEach(function (cand) {
+      var verdict = duplicateVerdict(cand, {
+        batch: !!(opts && opts.batch), learn: true
+      });
+      if (verdict.strong) skipped++;
+      else if (verdict.suspect) suspects.push(cand);
+      else allowed.push(cand);
+    });
+    if (skipped) {
+      showToast('已跳过 ' + skipped + ' 个已下载过的');
+    }
+    if (suspects.length) {
+      var names = suspects.slice(0, 3).map(function (c) {
+        return c.title || c.url || c.page || '';
+      }).filter(Boolean).join('、');
+      var ok = confirm('有 ' + suspects.length +
+        ' 个疑似重复（封面和已下载的很像）' +
+        (names ? '：' + names : '') +
+        '。确定一起下载吗？取消则跳过疑似的，只下其余。');
+      if (ok) allowed = allowed.concat(suspects);
+    }
+    return allowed;
+  }
+  /* ---- 跨站多重重复检测结束 ---- */
 
   // 全局已下载集合：列表页靠它标「已下载」。作者面板存的是数字 id、
   // 封面链接里是字符串 id，两种都存；旧的各作者键启动时合并进来，
@@ -5536,11 +6206,27 @@
     if (set.has(String(v.id)) ||
         (v.pageId && set.has(String(v.pageId))) ||
         set.has(videoIdFromHref(v.url))) return true;
-    // 作者面板里：标题命中随播同步的文件名匹配键，学到 id 后算已下载
-    // （勾选时自动跳过、列表标「已下过」都靠这里）
-    if (author && v.title && learnSyncDone(author.slug, author.slug, v.title,
-        [v.id, v.pageId, videoIdFromHref(v.url)])) return true;
-    return false;
+    // 批量面板五重判定（含大小+时长、封面）：强命中算已下载，
+    // 学到 id 后勾选自动跳过、列表标「已下过」都靠这里。
+    // 疑似重复不算已下载，照常勾选，下载点击时再确认。
+    return duplicateVerdict({
+      id: v.id, pageId: v.pageId, url: v.url,
+      authorSlug: author ? author.slug : '',
+      authorName: author ? author.slug : '',
+      title: v.title, duration: v.duration, thumb: v.thumb || ''
+    }, { batch: true, learn: true }).strong;
+  }
+  // 批量面板单个视频的完整判定（强/疑似都要，标徽章用）
+  function batchVideoVerdict(v, onAsync) {
+    return duplicateVerdict({
+      id: v.id, pageId: v.pageId, url: v.url,
+      authorSlug: author ? author.slug : '',
+      authorName: author ? author.slug : '',
+      title: v.title, duration: v.duration, thumb: v.thumb || ''
+    }, {
+      batch: true, learn: true,
+      asyncKey: 'batch:' + v.id, onAsync: onAsync
+    });
   }
 
   /* ================= 扫作者的全部视频 ================= */
@@ -6435,15 +7121,42 @@
       coverWrap.appendChild(el('span', 'position:absolute;left:6px;top:6px;' +
         'background:rgba(0,0,0,.62);color:#fff;font-size:11px;border-radius:999px;' +
         'padding:2px 7px', String(i + 1)));
-      if (videoDone(v, doneSet)) {
-        coverWrap.appendChild(el('span', 'position:absolute;left:6px;bottom:6px;' +
-          'background:rgba(22,163,74,.92);color:#fff;font-size:11px;font-weight:700;' +
-          'border-radius:999px;padding:2px 7px', '✓ 已下过'));
-      } else if (author && isPendingAuthor(author.slug, author.slug)) {
-        coverWrap.appendChild(el('span', 'position:absolute;left:6px;bottom:6px;' +
-          'background:rgba(245,158,11,.95);color:#111;font-size:11px;font-weight:700;' +
-          'border-radius:999px;padding:2px 7px', '待下'));
-      }
+      // 五重判定徽章：强命中绿「已下过」，只有封面像橙「疑似重复」
+      // （不取消勾选，下载点击时确认），都没命中才露待下。
+      // 封面哈希异步算完后 updateDupBadge 补标；强命中顺手取消勾选。
+      var dupBadgeEl = null;
+      var dupMetaEl = null;
+      var dupMetaParts = null;
+      var isPendingRow = !!(author && isPendingAuthor(author.slug, author.slug));
+      var updateDupBadge = function (verdict) {
+        var status = verdict.strong ? '已下过'
+          : (verdict.suspect ? '疑似重复' : (isPendingRow ? '待下' : ''));
+        if (dupBadgeEl) {
+          dupBadgeEl.textContent = verdict.strong ? '✓ 已下过' : status;
+          dupBadgeEl.style.display = status ? '' : 'none';
+          dupBadgeEl.style.background = verdict.strong
+            ? 'rgba(22,163,74,.92)' : 'rgba(245,158,11,.95)';
+          dupBadgeEl.style.color = verdict.strong ? '#fff' : '#111';
+        }
+        if (dupMetaEl && dupMetaParts) {
+          var parts = dupMetaParts.slice();
+          if (status) parts.push(status);
+          var entry = rowById[v.id];
+          if (entry) entry.metaBase = parts.join(' · ');
+          dupMetaEl.textContent = parts.join(' · ');
+        }
+        return status;
+      };
+      var dupVerdictRow = batchVideoVerdict(v, function () {
+        var now = batchVideoVerdict(v);
+        updateDupBadge(now);
+        if (now.strong && selected.delete(v.id)) {
+          try { refresh(); } catch (e) {}
+        }
+      });
+      dupBadgeEl = el('span', 'position:absolute;left:6px;bottom:6px;' +
+        'font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px', '');
+      coverWrap.appendChild(dupBadgeEl);
       var box = el('input', 'position:absolute;right:6px;top:6px;width:24px;height:24px;' +
         'margin:0;accent-color:#2b7fff;cursor:pointer;' +
         'filter:drop-shadow(0 1px 3px rgba(0,0,0,.7))');
@@ -6470,16 +7183,17 @@
       if (kindOf[v.id] === 'author') meta.push('已屏蔽作者');
       if (kindOf[v.id] === 'duration') meta.push('时长不符');
       if (kindOf[v.id] === 'dup') meta.push('重复');
-      if (videoDone(v, doneSet)) meta.push('已下过');
-      else if (author && isPendingAuthor(author.slug, author.slug)) meta.push('待下');
-      var metaEl = el('div', 'font-size:12px;color:#8fa3bf;margin-top:2px',
-        meta.join(' · '));
+      dupMetaParts = meta;
+      var metaEl = el('div', 'font-size:12px;color:#8fa3bf;margin-top:2px', '');
+      dupMetaEl = metaEl;
       textBox.appendChild(metaEl);
       row.appendChild(textBox);
       rowById[v.id] = {
         row: row, box: box, video: v, metaEl: metaEl,
-        metaBase: meta.join(' · ')
+        metaBase: meta.join(' · '), dupBadgeEl: dupBadgeEl,
+        dupMetaParts: dupMetaParts, isPendingRow: isPendingRow
       };
+      updateDupBadge(dupVerdictRow);
       list.appendChild(row);
     });
     list.dataset.xvList = '1';
@@ -6502,13 +7216,32 @@
       visibleVideos().forEach(fn);
       refresh();
     }
+    var lastDupQuality = null;
     function refresh() {
       var kw = search.value.trim().toLowerCase();
       var totalMin = 0;
       var unknownDur = 0;
       var q = qualityChoice();
+      // 大小+时长判定跟当前清晰度的预估区间走：换清晰度重判徽章
+      var dupQualityChanged = lastDupQuality !== q;
+      lastDupQuality = q;
       allVideos.forEach(function (v) {
         var r = rowById[v.id];
+        if (dupQualityChanged && r.dupBadgeEl) {
+          var verdictNow = batchVideoVerdict(v);
+          var statusNow = verdictNow.strong ? '已下过'
+            : (verdictNow.suspect ? '疑似重复'
+              : (r.isPendingRow ? '待下' : ''));
+          r.dupBadgeEl.textContent = verdictNow.strong
+            ? '✓ 已下过' : statusNow;
+          r.dupBadgeEl.style.display = statusNow ? '' : 'none';
+          r.dupBadgeEl.style.background = verdictNow.strong
+            ? 'rgba(22,163,74,.92)' : 'rgba(245,158,11,.95)';
+          r.dupBadgeEl.style.color = verdictNow.strong ? '#fff' : '#111';
+          var partsNow = (r.dupMetaParts || []).slice();
+          if (statusNow) partsNow.push(statusNow);
+          r.metaBase = partsNow.join(' · ');
+        }
         r.box.checked = selected.has(v.id);
         r.row.style.display = (!kw || (v.title || '').toLowerCase().indexOf(kw) !== -1) ? 'flex' : 'none';
         var isSel = selected.has(v.id);
@@ -6566,13 +7299,14 @@
       var out = [];
       allVideos.forEach(function (v, i) {
         if (selected.has(v.id)) {
-          out.push({ id: v.id, pageId: v.pageId || '', url: v.url, title: v.title, thumb: v.thumb || '', _num: i + 1 });
+          out.push({ id: v.id, pageId: v.pageId || '', url: v.url, title: v.title, thumb: v.thumb || '', duration: v.duration, author: author ? author.slug : '', _num: i + 1 });
         }
       });
       return out;
     }
     function start(q) {
-      var chosen = chosenList();
+      // 下载点击闸门：强命中跳过并提示，疑似整批确认一次
+      var chosen = dupDownloadGateBatch(chosenList(), { batch: true });
       if (!chosen.length) {
         countLine.textContent = '先勾选至少一个视频';
         return;
@@ -6587,7 +7321,13 @@
     var dlRow = btnRow([
       mkBtn('转到随播下载', BTN_RED + ';padding:12px 14px;font-size:15px', function () {
         var width = String(allVideos.length).length;
-        sendToDownloaderApp(chosenList().map(function (v) {
+        // 下载点击闸门：强命中跳过并提示，疑似整批确认一次
+        var gated = dupDownloadGateBatch(chosenList(), { batch: true });
+        if (!gated.length) {
+          showToast('没有要下载的（已下载过的都跳过了）');
+          return;
+        }
+        sendToDownloaderApp(gated.map(function (v) {
           return {
             id: v.id, pageId: v.pageId || '',
             title: v.title || '',
@@ -7174,27 +7914,55 @@
         singleEst.style.display = est ? '' : 'none';
       };
       updateSingleEst();
+      // 单视频页重复判定候选；先判一次把封面哈希排上队，
+      // 点下载时闸门就能用上（强命中跳过提示、疑似先确认）
+      var singleCandidate = function () {
+        var pageAuthor = currentPageAuthor();
+        var durEl = document.querySelector('.duration');
+        var videoEl = document.querySelector('video');
+        var dur = dupDurationSeconds(durEl ? durEl.textContent.trim() : '');
+        if (!(dur > 0) && videoEl && isFinite(videoEl.duration) &&
+            videoEl.duration > 0) {
+          dur = videoEl.duration;
+        }
+        return {
+          id: videoIdFromHref(location.pathname),
+          url: location.href,
+          title: document.title.replace(/\s*-\s*XVIDEOS.*$/i, '').trim(),
+          authorName: pageAuthor ? pageAuthor.name : '',
+          authorSlug: pageAuthor ? pageAuthor.slug : '',
+          duration: dur,
+          thumb: (document.querySelector('meta[property="og:image"]') || {}).content || ''
+        };
+      };
+      safe(function () {
+        duplicateVerdict(singleCandidate(), { learn: true });
+      }, 'dupSingleWarm');
       showPanel([
         line('下载这个视频', true),
         qualityRow(updateSingleEst),
         singleEst,
         btnRow([
           mkBtn('转到随播', BTN_RED, function () {
-            var pageAuthor = currentPageAuthor();
+            var cand = singleCandidate();
+            if (!dupDownloadGateSingle(cand)) return;
             sendToDownloaderApp([{
-              id: videoIdFromHref(location.pathname),
-              title: document.title.replace(/\s*-\s*XVIDEOS.*$/i, '').trim(),
+              id: cand.id,
+              title: cand.title,
               page: location.href,
-              author: pageAuthor ? pageAuthor.name : '',
+              author: cand.authorName,
               num: '',
               quality: qualityChoice(),
               targetHeight: qualityTargetHeight(qualityChoice()),
-              thumb: (document.querySelector('meta[property="og:image"]') || {}).content || ''
+              thumb: cand.thumb
             }]);
           })
         ]),
         btnRow([
-          mkBtn('浏览器下载', BTN, function () { downloadSingle(qualityChoice()); })
+          mkBtn('浏览器下载', BTN, function () {
+            if (!dupDownloadGateSingle(singleCandidate())) return;
+            downloadSingle(qualityChoice());
+          })
         ]),
         btnRow([mkBtn('关闭', BTN, hidePanel)])
       ]);
