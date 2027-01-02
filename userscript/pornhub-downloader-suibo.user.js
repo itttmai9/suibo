@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.5
-// @description  批量/单个下载转随播；分类全量自动识别/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片开关；设置导入导出
+// @version      0.2.7
+// @description  作者批量只下他上传的（不含标记/出演）；批量/单个下载转随播；分类全量自动识别/作者屏蔽、单视频屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片/VR/付费开关、关键词过滤；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
 // @match        *://pornhub.com/*
@@ -60,9 +60,36 @@
   if (settings.hidePending == null) settings.hidePending = false;
   if (settings.showHidden == null) settings.showHidden = false;
   if (settings.hideShorts == null) settings.hideShorts = true;
+  if (settings.hideVR == null) settings.hideVR = false;
+  if (settings.hidePaid == null) settings.hidePaid = false;
+  if (!Array.isArray(settings.keywords)) settings.keywords = [];
+  settings.keywords = settings.keywords.map(function (x) {
+    return String(x || '').trim();
+  }).filter(Boolean);
   var blockedAuthors = cleanList(load('phdl_blocked_authors', []));
   var pendingAuthors = cleanList(load('phdl_pending_authors', []));
   var hiddenAuthors = cleanList(load('phdl_hidden_authors', []));
+  /* 单视频屏蔽：一集一个女配时只藏这一集，不动作者其他视频 */
+  var blockedVideos = (function () {
+    var v = load('phdl_blocked_videos', []);
+    if (!Array.isArray(v)) return [];
+    var seen = {}, out = [];
+    v.forEach(function (x) {
+      var key = x && typeof x === 'object' ? String(x.key || x.id || '') : String(x || '');
+      if (!key || seen[key]) return;
+      seen[key] = 1;
+      out.push({ key: key,
+        title: x && x.title ? String(x.title) : '',
+        author: x && x.author ? String(x.author) : '',
+        url: x && x.url ? String(x.url) : '' });
+    });
+    return out;
+  })();
+  function isVideoBlocked(key) {
+    key = String(key || '');
+    return blockedVideos.some(function (x) { return x.key === key; });
+  }
+  function saveBlockedVideos() { save('phdl_blocked_videos', blockedVideos); }
   var doneSet = new Set((load('phdl_done_all', []) || []).map(String));
   var catNames = load('phdl_catnames', {}) || {};
   var catCache = load('phdl_video_cats', {}) || {};
@@ -682,12 +709,20 @@
   }
   function cardInfo(card) {
     var link = $('a[href*="viewkey="]', card);
-    if (!link) return null;
-    var key = viewkeyOf(link.getAttribute('href'));
+    var key = link ? viewkeyOf(link.getAttribute('href')) : '';
+    if (!key) {
+      // 选择器兜底：有些卡片链接不带 viewkey，编号在 data 属性里
+      var vkEl = card.hasAttribute && card.hasAttribute('data-video-vkey')
+        ? card : $('[data-video-vkey], [data-vkey]', card);
+      key = vkEl ? (vkEl.getAttribute('data-video-vkey') ||
+        vkEl.getAttribute('data-vkey') || '') : '';
+      if (!link) link = $('a[href*="view_video"]', card);
+    }
     if (!key) return null;
     var img = $('img', card);
-    var title = link.getAttribute('title') ||
-      (img && (img.getAttribute('alt') || '')) || link.textContent.trim();
+    var title = (link && link.getAttribute('title')) ||
+      (img && (img.getAttribute('alt') || '')) ||
+      (link ? link.textContent.trim() : '');
     title = String(title || '').replace(/\s+/g, ' ').trim();
     var author = null;
     $$('a[href]', card).some(function (a) {
@@ -695,6 +730,7 @@
       if (au) { au.name = a.textContent.trim() || au.slug; author = au; return true; }
       return false;
     });
+    var authorRaw = author;
     if (!author && isAuthorPage) author = currentAuthor;
     var thumb = img ? (lazyUrlOf(img) || img.getAttribute('src') || '') : '';
     if (/^data:/.test(thumb)) thumb = '';
@@ -726,8 +762,11 @@
     }
     return {
       key: key, card: card, link: link, title: title, author: author,
+      authorRaw: authorRaw,
       thumb: thumb, durationSec: durationSec, sizeBytes: sizeBytes,
-      url: new URL(link.getAttribute('href'), location.href).href
+      url: link && link.getAttribute('href')
+        ? new URL(link.getAttribute('href'), location.href).href
+        : location.origin + '/view_video.php?viewkey=' + key
     };
   }
   function allCards() {
@@ -741,6 +780,15 @@
       seen.push(card);
       var info = cardInfo(card);
       if (info) out.push(info);
+    });
+    // 链接不带 viewkey 的卡片：按 data-video-vkey 补扫
+    $$('[data-video-vkey]').forEach(function (n) {
+      var card = n.querySelector && n.querySelector('img') ? n : cardContainer(n);
+      if (seen.indexOf(card) !== -1) return;
+      var info = cardInfo(card);
+      if (!info) return;
+      seen.push(card);
+      out.push(info);
     });
     return out;
   }
@@ -956,6 +1004,7 @@
     var sig = [done ? 1 : 0, suspect ? 1 : 0, pending ? 1 : 0,
       inList(blockedAuthors, info.author) ? 1 : 0,
       inList(hiddenAuthors, info.author) ? 1 : 0,
+      isVideoBlocked(info.key) ? 1 : 0,
       info.author ? info.author.slug : ''].join('|');
     // 贴封面图底部：按图在容器里的实际位置算偏移，
     // 容器下面还有标题时条往上抬，不压标题（用户截图纠正）
@@ -1013,8 +1062,11 @@
     var bar = el('div', BAR_CSS);
     bar.className = 'phdl-bar';
     bar.dataset.phdlOwn = '1';
+    bar.appendChild(barBtn('✕', '屏蔽此片', isVideoBlocked(info.key), function () {
+      toggleVideoBlock(info);
+    }));
     if (info.author) {
-      bar.appendChild(barBtn('⊘', '屏蔽', inList(blockedAuthors, info.author), function () {
+      bar.appendChild(barBtn('⊘', '屏蔽作者', inList(blockedAuthors, info.author), function () {
         toggleAuthor('block', info.author);
       }));
       bar.appendChild(barBtn('◐', '隐藏', inList(hiddenAuthors, info.author), function () {
@@ -1079,6 +1131,26 @@
     saveLists(); applyBlocking();
   }
 
+
+  function toggleVideoBlock(info) {
+    if (!info || !info.key) return;
+    var key = String(info.key);
+    var title = info.title || key;
+    if (isVideoBlocked(key)) {
+      blockedVideos = blockedVideos.filter(function (x) { return x.key !== key; });
+      toast('已取消屏蔽此片');
+    } else {
+      blockedVideos.push({ key: key, title: title,
+        author: info.author ? (info.author.name || info.author.slug || '') :
+          (typeof info.author === 'string' ? info.author : ''),
+        url: info.url || info.page || '' });
+      toast('已屏蔽此片（只藏这一集）', function () {
+        blockedVideos = blockedVideos.filter(function (x) { return x.key !== key; });
+        saveBlockedVideos(); applyBlocking();
+      });
+    }
+    saveBlockedVideos(); applyBlocking();
+  }
 
   /* ---------- 广告屏蔽 / 短片 / 空区收起 ---------- */
   // 之前脚本完全没拦广告：截图里 ourdream.ai 视频广告、去广告灰块都在。
@@ -1355,6 +1427,41 @@
     applyHiddenMarks('data-phdl-cell-hidden', 'phdlCellHidden', desired);
   }
 
+  /* VR / 付费 / 关键词判定（借鉴同类脚本的过滤思路，自己实现）：
+     VR 只认标题里的独立 VR/360/Virtual Reality 或 VR 徽标，
+     不认单词中间的 vr，避免误伤；付费只认徽标/类名，不猜标题 */
+  function cardBadgeText(card) {
+    var out = [];
+    $$('[class*="badge" i], [class*="premium" i], [class*="paid" i], ' +
+       '[class*="vr" i]', card).forEach(function (n) {
+      if (n.closest('.phdl-bar, .phdl-badge')) return;
+      out.push((n.className || '') + ' ' + (n.textContent || ''));
+    });
+    return out.join(' ');
+  }
+  function isVRCard(info) {
+    if (/\bVR\b|360\s*°|virtual\s*reality/i.test(info.title || '')) return true;
+    return /\bvr\b|virtual/i.test(cardBadgeText(info.card));
+  }
+  function isPaidCard(info) {
+    if (info.card.querySelector &&
+        info.card.querySelector('[class*="premium" i], [class*="paid" i]')) {
+      return true;
+    }
+    return /premium|付费|会员专享/i.test(cardBadgeText(info.card));
+  }
+  function keywordHit(info) {
+    if (!settings.keywords.length) return '';
+    var hay = ((info.title || '') + ' ' +
+      (info.author ? (info.author.name || info.author.slug || '') : ''))
+      .toLowerCase();
+    for (var i = 0; i < settings.keywords.length; i++) {
+      var k = settings.keywords[i].toLowerCase();
+      if (k && hay.indexOf(k) >= 0) return settings.keywords[i];
+    }
+    return '';
+  }
+
   /* ---------- 屏蔽判定 ---------- */
   var blockedCount = 0;
   function applyBlocking() {
@@ -1372,9 +1479,15 @@
         var pending = inList(pendingAuthors, info.author);
         // 作者主页也屏蔽（用户要求：有些作者一集一个女配，
         // 进主页也要按分类/作者过滤），不再整页豁免
-        if (pending && !done) {
+        // 单视频屏蔽最优先：明确点过此片，待下/已下载也不放行
+        if (isVideoBlocked(info.key)) hide = true;
+        else if (inList(blockedAuthors, info.author)) hide = true;
+        else if (keywordHit(info)) hide = true;
+        else if (settings.hideVR && isVRCard(info)) hide = true;
+        else if (settings.hidePaid && isPaidCard(info)) hide = true;
+        else if (pending && !done) {
           hide = !!settings.hidePending;
-        } else if (inList(blockedAuthors, info.author)) hide = true;
+        }
         else if (inList(hiddenAuthors, info.author) && !settings.showHidden) hide = true;
         else if (done && settings.hideDone) hide = true;
         else if (settings.cats.length) {
@@ -1416,7 +1529,9 @@
   function sendToSuibo(items) {
     if (!items.length) { toast('先勾选至少一个'); return; }
     var kept = [], suspects = [], skipped = 0;
+    var blockedSkipped = 0;
     items.forEach(function (it) {
+      if (isVideoBlocked(it.id)) { blockedSkipped++; return; }
       var verdict = dupVerdict({
         key: it.id, title: it.title, author: it.author,
         durationSec: it.durationSec || 0, sizeBytes: it.sizeBytes || 0,
@@ -1438,13 +1553,17 @@
       } catch (e) { ok = false; }
       if (ok) suspects.forEach(function (s) { kept.push(s.it); });
       else if (!kept.length) {
-        toast(skipped ? '已下载过，跳过 ' + skipped + ' 个' : '已取消下载');
+        toast(blockedSkipped ? '已屏蔽此片，跳过 ' + blockedSkipped + ' 个' :
+          skipped ? '已下载过，跳过 ' + skipped + ' 个' : '已取消下载');
         applyBlocking();
         return;
       }
     }
     if (!kept.length) {
-      toast('已下载过，跳过 ' + skipped + ' 个');
+      toast(blockedSkipped && !skipped ?
+        '已屏蔽此片，跳过 ' + blockedSkipped + ' 个' :
+        '已下载过，跳过 ' + skipped + ' 个' +
+        (blockedSkipped ? '，屏蔽跳过 ' + blockedSkipped + ' 个' : ''));
       applyBlocking();
       return;
     }
@@ -1472,7 +1591,8 @@
     };
     sendChunk(0);
     toast('已转到随播（' + items.length + ' 个）' +
-      (skipped ? '，已下载跳过 ' + skipped + ' 个' : ''));
+      (skipped ? '，已下载跳过 ' + skipped + ' 个' : '') +
+      (blockedSkipped ? '，屏蔽跳过 ' + blockedSkipped + ' 个' : ''));
     applyBlocking();
   }
 
@@ -1628,7 +1748,40 @@
     sw.appendChild(chip('隐藏短片', settings.hideShorts, function () {
       settings.hideShorts = !settings.hideShorts; saveSettings(); applyBlocking(); openSettings();
     }));
+    sw.appendChild(chip('隐藏VR', settings.hideVR, function () {
+      settings.hideVR = !settings.hideVR; saveSettings(); applyBlocking(); openSettings();
+    }));
+    sw.appendChild(chip('隐藏付费', settings.hidePaid, function () {
+      settings.hidePaid = !settings.hidePaid; saveSettings(); applyBlocking(); openSettings();
+    }));
     body.appendChild(sw);
+
+    body.appendChild(sectionTitle('关键词过滤（标题/作者含词就藏，' +
+      settings.keywords.length + ' 个）'));
+    var kwRow = el('div', 'display:flex;gap:8px;align-items:center');
+    var kwInput = el('input',
+      'flex:1;box-sizing:border-box;background:#222;color:#fff;border:1px solid #444;' +
+      'border-radius:99px;padding:9px 14px;font:13px sans-serif;outline:none');
+    kwInput.type = 'text';
+    kwInput.placeholder = '输入关键词，如某个词/名字';
+    kwRow.appendChild(kwInput);
+    kwRow.appendChild(chip('添加', false, function () {
+      var k = (kwInput.value || '').trim();
+      if (!k) return;
+      if (settings.keywords.indexOf(k) < 0) settings.keywords.push(k);
+      saveSettings(); applyBlocking(); openSettings();
+    }));
+    body.appendChild(kwRow);
+    if (settings.keywords.length) {
+      var kwList = el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px');
+      settings.keywords.forEach(function (k) {
+        kwList.appendChild(chip(k + ' ✕', true, function () {
+          settings.keywords = settings.keywords.filter(function (x) { return x !== k; });
+          saveSettings(); applyBlocking(); openSettings();
+        }));
+      });
+      body.appendChild(kwList);
+    }
     body.appendChild(qualityRow());
 
     body.appendChild(authorListSection('待下作者', pendingAuthors, 'pending', [
@@ -1649,12 +1802,40 @@
     ]));
     body.appendChild(authorListSection('屏蔽作者', blockedAuthors, 'block'));
 
+    body.appendChild(sectionTitle('屏蔽的单个视频（' + blockedVideos.length + ' 个）'));
+    if (!blockedVideos.length) {
+      body.appendChild(el('div', 'color:#888',
+        '还没有。封面条点「屏蔽此片」只藏这一集，作者其他视频照常显示'));
+    }
+    blockedVideos.slice().reverse().forEach(function (v) {
+      var row = el('div', 'display:flex;align-items:center;gap:10px;padding:7px 0;' +
+        'border-bottom:1px solid #262626');
+      var label = el('a', 'color:#fff;flex:1;text-decoration:none;overflow:hidden;' +
+        'text-overflow:ellipsis;white-space:nowrap',
+        (v.title || v.key) + (v.author ? ' · ' + v.author : ''));
+      label.href = v.url || ('/view_video.php?viewkey=' + v.key);
+      row.appendChild(label);
+      row.appendChild(chip('取消', false, function () {
+        toggleVideoBlock({ key: v.key, title: v.title, url: v.url });
+        openSettings();
+      }));
+      body.appendChild(row);
+    });
+    if (blockedVideos.length) {
+      var bvBtns = el('div', 'display:flex;gap:8px;margin-top:8px');
+      bvBtns.appendChild(chip('一键显示全部', false, function () {
+        blockedVideos = []; saveBlockedVideos(); applyBlocking(); openSettings();
+      }));
+      body.appendChild(bvBtns);
+    }
+
     body.appendChild(sectionTitle('设置备份'));
     var bk = el('div', 'display:flex;gap:8px;flex-wrap:wrap');
     bk.appendChild(chip('导出', false, function () {
       var data = JSON.stringify({
         settings: settings, blocked: blockedAuthors, pending: pendingAuthors,
-        hidden: hiddenAuthors, done: Array.from(doneSet), catNames: catNames
+        hidden: hiddenAuthors, done: Array.from(doneSet), catNames: catNames,
+        blockedVideos: blockedVideos
       });
       if (navigator.clipboard) navigator.clipboard.writeText(data);
       prompt('复制这份设置：', data);
@@ -1664,13 +1845,31 @@
       if (!raw) return;
       try {
         var d = JSON.parse(raw);
-        if (d.settings) settings = d.settings;
+        if (d.settings) {
+          settings = d.settings;
+          if (!Array.isArray(settings.cats)) settings.cats = [];
+          if (!Array.isArray(settings.keywords)) settings.keywords = [];
+          if (settings.hideDone == null) settings.hideDone = true;
+          if (settings.hideShorts == null) settings.hideShorts = true;
+        }
         blockedAuthors = cleanList(d.blocked);
         pendingAuthors = cleanList(d.pending);
         hiddenAuthors = cleanList(d.hidden);
         if (Array.isArray(d.done)) d.done.forEach(function (x) { doneSet.add(String(x)); });
         if (d.catNames) catNames = d.catNames;
-        saveSettings(); saveLists(); saveDone(); save('phdl_catnames', catNames);
+        if (Array.isArray(d.blockedVideos)) {
+          d.blockedVideos.forEach(function (x) {
+            var key = x && typeof x === 'object' ? String(x.key || x.id || '') : String(x || '');
+            if (key && !isVideoBlocked(key)) {
+              blockedVideos.push({ key: key,
+                title: x && x.title ? String(x.title) : '',
+                author: x && x.author ? String(x.author) : '',
+                url: x && x.url ? String(x.url) : '' });
+            }
+          });
+        }
+        saveSettings(); saveLists(); saveDone(); saveBlockedVideos();
+        save('phdl_catnames', catNames);
         applyBlocking(); openSettings(); toast('导入完成');
       } catch (e) { toast('这份设置读不了'); }
     }));
@@ -1678,10 +1877,46 @@
     openPanel([head, body]);
   }
 
-  /* ---------- 作者批量 ---------- */
+  /* ---------- 作者批量（只下他上传的，不下标记/出演的） ----------
+     pornstar 主页分两块：「上传的视频」和「标记的视频」（别人上传、
+     他出演被标记）。地址也不一样：/videos/upload 才是上传的，
+     /videos 是标记/出演的。旧版扫 /videos + 主页混排，180 个里
+     大半是标记的（真机截图：上传共 63 个）。
+     model 的 /videos、users 的 /videos/public、channels 的 /videos
+     本身就是上传列表。 */
+  function isOwnUpload(info) {
+    // 卡片上写明的上传者不是本人 = 标记/出演的，排除；
+    // 没写上传者时靠来源页/区块判定，不在这里误杀
+    if (!info || !currentAuthor) return true;
+    var raw = info.authorRaw;
+    if (!raw || !raw.slug) return true;
+    return normSlug(raw.slug) === normSlug(currentAuthor.slug);
+  }
+  var UPLOAD_HEAD_RE = /上传的视频|Uploaded Videos/i;
+  var TAGGED_HEAD_RE = /标记的视频|出演的视频|Tagged Videos|Featured Videos/i;
+  function sectionKindOf(node, root) {
+    // 卡片属于它前面最近的区块标题：上传区 / 标记区 / 不知道
+    if (!node || !node.ownerDocument) return '';
+    var kind = '';
+    $$('h1,h2,h3,h4', root || node.ownerDocument).forEach(function (h) {
+      var t = (h.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length > 80) return;
+      var k = TAGGED_HEAD_RE.test(t) ? 'tagged'
+        : UPLOAD_HEAD_RE.test(t) ? 'upload' : '';
+      if (!k) return;
+      // 标题在卡片前面（文档顺序）才算数，后面的不算
+      if (h.compareDocumentPosition(node) & 4) kind = k;
+    });
+    return kind;
+  }
+  function keepForBatch(info, root) {
+    if (!info) return false;
+    if (info.card && sectionKindOf(info.card, root) === 'tagged') return false;
+    return isOwnUpload(info);
+  }
   function parseCardsFromHtml(html, baseUrl) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
-    var seen = {}, out = [];
+    var seen = {}, out = [], excluded = 0;
     $$('a[href*="viewkey="]', doc).forEach(function (a) {
       var key = viewkeyOf(a.getAttribute('href'));
       if (!key || seen[key]) return;
@@ -1689,10 +1924,38 @@
       // 复用卡片解析，时长/大小/封面一起带出来给重复判定
       var info = cardInfo(cardContainer(a));
       if (!info) return;
+      if (!keepForBatch(info, doc)) { excluded++; return; }
       info.url = new URL(a.getAttribute('href'), baseUrl).href;
       if (!info.author) info.author = currentAuthor;
       out.push(info);
     });
+    $$('[data-video-vkey]', doc).forEach(function (n) {
+      var key = n.getAttribute('data-video-vkey');
+      if (!key || seen[key]) return;
+      var info = cardInfo(n.querySelector && n.querySelector('img')
+        ? n : cardContainer(n));
+      if (!info) return;
+      if (!keepForBatch(info, doc)) { excluded++; return; }
+      seen[key] = 1;
+      info.url = new URL('/view_video.php?viewkey=' + key, baseUrl).href;
+      if (!info.author) info.author = currentAuthor;
+      out.push(info);
+    });
+    if (!out.length && !excluded) {
+      // 最后一道兜底：整页标记都对不上时，从页面数据里认 viewkey。
+      // 只在正常解析为 0 时用，避免把推荐区视频混进来；
+      // 本页明明有卡片但全被判为标记/出演时绝不走兜底，
+      // 不然刚排除的又会被 viewkey 全捞回来
+      var re = /viewkey=([a-z0-9]+)/gi, m;
+      while ((m = re.exec(html)) && out.length < 60) {
+        if (seen[m[1]]) continue;
+        seen[m[1]] = 1;
+        out.push({ key: m[1], card: null, link: null, title: '',
+          author: currentAuthor, thumb: '', durationSec: 0, sizeBytes: 0,
+          url: new URL('/view_video.php?viewkey=' + m[1], baseUrl).href });
+      }
+    }
+    out.excluded = excluded;
     return out;
   }
 
@@ -1702,44 +1965,118 @@
     scanning = true;
     var status = el('div', 'color:#ffb84d', '正在扫描…');
     var cancelBtn = chip('取消', false, function () { scanning = false; closePanel(); });
-    openPanel([el('div', 'font-size:17px;font-weight:800', '下载作者全部视频'), status, cancelBtn]);
-    var all = [], seen = {};
-    var base = location.origin + location.pathname.replace(/\/$/, '');
-    var page = 1;
-    function next() {
-      if (!scanning) return;
-      if (page > 60) return finish();
-      var url = base + (page === 1 ? '' : '?page=' + page);
-      status.textContent = '正在扫描第 ' + page + ' 页，已找到 ' + all.length + ' 个…';
-      fetchText(url).then(function (html) {
-        var fresh = parseCardsFromHtml(html, url).filter(function (v) {
-          if (seen[v.key]) return false;
-          seen[v.key] = 1; return true;
-        });
-        if (!fresh.length) return finish();
-        all = all.concat(fresh);
-        page++;
-        setTimeout(next, 350);
-      }).catch(function () { finish(); });
+    openPanel([el('div', 'font-size:17px;font-weight:800', '下载作者上传的视频'), status, cancelBtn]);
+    var all = [], seen = {}, note = '', excludedTagged = 0;
+    function addFresh(list) {
+      var n = 0;
+      (list || []).forEach(function (v) {
+        if (!v || !v.key || seen[v.key]) return;
+        seen[v.key] = 1;
+        if (!v.author) v.author = currentAuthor;
+        all.push(v); n++;
+      });
+      return n;
     }
+    /* 先收当前页已经显示的视频：pornstar 主页只露 1-9 个，
+       后台抓取被维护/验证页拦住时，至少这几个能下，
+       不再直接报「没扫到视频」（真机截图问题） */
+    var seedCount = 0;
+    try {
+      var seedAll = allCards();
+      var seedKeep = seedAll.filter(function (v) { return keepForBatch(v); });
+      excludedTagged += seedAll.length - seedKeep.length;
+      seedCount = addFresh(seedKeep);
+    } catch (e) {}
+    /* 候选地址只认「上传的」列表，绝不退回标记/出演页或主页混排：
+       pornstar /videos/upload（/videos 是标记的，不能用）、
+       users /videos/public、model/channels /videos。
+       页面上现成的上传列表链接优先，其次按类型拼地址 */
+    var profileBase = location.origin + '/' + currentAuthor.type + '/' +
+      encodeURIComponent(currentAuthor.slug);
+    var uploadSuffix = currentAuthor.type === 'pornstar' ? '/videos/upload'
+      : currentAuthor.type === 'users' ? '/videos/public' : '/videos';
+    var candidates = [];
+    function addCand(u) {
+      try {
+        u = new URL(u, location.href).href.replace(/\/$/, '');
+        if (candidates.indexOf(u) < 0) candidates.push(u);
+      } catch (e) {}
+    }
+    $$('a[href]').forEach(function (a) {
+      var href = a.getAttribute('href') || '';
+      var au = authorOfHref(href);
+      if (au && normSlug(au.slug) === normSlug(currentAuthor.slug) &&
+          href.indexOf(uploadSuffix) !== -1) addCand(href);
+    });
+    addCand(profileBase + uploadSuffix);
+    var candIdx = 0, chosenBase = '', page = 1;
     function finish() {
       scanning = false;
-      if (!all.length) { status.textContent = '没扫到视频'; return; }
-      showBatch(all);
+      if (!all.length) {
+        status.textContent = '没扫到视频：网站没返回视频列表（可能维护/验证拦截），' +
+          '刷新页面能正常看视频后再点一次';
+        return;
+      }
+      if (excludedTagged) {
+        note = (note ? note + '；' : '') +
+          '已排除标记/出演的 ' + excludedTagged + ' 个';
+      }
+      showBatch(all, note);
     }
-    next();
+    function paginate() {
+      if (!scanning) return;
+      if (page > 60) return finish();
+      var url = chosenBase + (chosenBase.indexOf('?') === -1 ? '?' : '&') +
+        'page=' + page;
+      status.textContent = '正在扫描第 ' + page + ' 页，已找到 ' + all.length + ' 个…';
+      fetchText(url).then(function (html) {
+        var parsed = parseCardsFromHtml(html, url);
+        excludedTagged += parsed.excluded || 0;
+        var fresh = addFresh(parsed);
+        if (!fresh) return finish();
+        page++;
+        setTimeout(paginate, 350);
+      }).catch(function () {
+        if (all.length > seedCount) return finish();
+        note = '网站没返回更多，先显示当前页的 ' + all.length + ' 个';
+        finish();
+      });
+    }
+    function probe() {
+      if (!scanning) return;
+      if (candIdx >= candidates.length) {
+        if (seedCount) {
+          note = '网站没返回更多，先显示当前页的 ' + all.length + ' 个';
+        }
+        return finish();
+      }
+      var url = candidates[candIdx++];
+      status.textContent = '正在扫描，已找到 ' + all.length + ' 个…';
+      fetchText(url).then(function (html) {
+        var list = parseCardsFromHtml(html, url);
+        excludedTagged += list.excluded || 0;
+        if (!list.length) return probe();
+        chosenBase = url;
+        addFresh(list);
+        page = 2;
+        paginate();
+      }).catch(function () { probe(); });
+    }
+    probe();
   }
 
-  function showBatch(all) {
+  function showBatch(all, note) {
     // 先逐个判重复：强命中不默认勾选（下载时也会跳过），
     // 疑似默认勾选但带橙标，点下载时会再确认一次
     all.forEach(function (v) { v._dup = dupVerdict(v); });
     var selected = new Set();
     all.forEach(function (v) {
-      if (!doneSet.has(v.key) && v._dup.level !== 'strong') selected.add(v.key);
+      if (!doneSet.has(v.key) && v._dup.level !== 'strong' &&
+          !isVideoBlocked(v.key)) selected.add(v.key);
     });
     var head = el('div', 'font-size:16px;font-weight:800',
-      '共 ' + all.length + ' 个视频，勾选要下的');
+      '共 ' + all.length + ' 个上传的视频，勾选要下的' +
+      (note ? '（' + note + '）' : ''));
     var recentInput = el('input',
       'width:56px;background:#222;color:#fff;border:1px solid #444;border-radius:10px;' +
       'padding:7px;text-align:center');
@@ -1783,7 +2120,11 @@
         'background:rgba(0,0,0,.55);color:#000;font-weight:800;text-align:center;line-height:24px');
       check.className = 'phdl-check';
       cover.appendChild(check);
-      if (doneSet.has(v.key) || v._dup.level === 'strong') {
+      if (isVideoBlocked(v.key)) {
+        cover.appendChild(el('span',
+          'position:absolute;bottom:6px;left:6px;background:#ff5c5c;color:#000;' +
+          'border-radius:99px;padding:1px 8px;font-size:11px;font-weight:700', '✕ 已屏蔽此片'));
+      } else if (doneSet.has(v.key) || v._dup.level === 'strong') {
         cover.appendChild(el('span',
           'position:absolute;bottom:6px;left:6px;background:#7ee787;color:#000;' +
           'border-radius:99px;padding:1px 8px;font-size:11px;font-weight:700', '✓ 已下载'));
@@ -1818,12 +2159,16 @@
       var n = parseInt(recentInput.value, 10) || 0;
       selected.clear();
       all.slice(0, n).forEach(function (v) {
-        if (!doneSet.has(v.key) && v._dup.level !== 'strong') selected.add(v.key);
+        if (!doneSet.has(v.key) && v._dup.level !== 'strong' &&
+            !isVideoBlocked(v.key)) selected.add(v.key);
       });
       refresh();
     }));
     controls.appendChild(chip('全选', false, function () {
-      all.forEach(function (v) { selected.add(v.key); }); refresh();
+      all.forEach(function (v) {
+        if (!isVideoBlocked(v.key)) selected.add(v.key);
+      });
+      refresh();
     }));
     controls.appendChild(chip('反选', false, function () {
       all.forEach(function (v) {
@@ -1851,7 +2196,7 @@
   }
 
   /* ---------- 悬浮按钮 ---------- */
-  var floatBtn = null, authorBtn = null;
+  var floatBtn = null, authorBtn = null, blockBtn = null;
   function mkFloat(text, bottom, fn) {
     // 悬浮按钮是自己的节点，MutationObserver 要认得，别自己触发自己
     var b = el('button',
@@ -1871,7 +2216,18 @@
     var floatText = '屏蔽设置（已屏蔽 ' + blockedCount + '）';
     if (floatBtn.textContent !== floatText) floatBtn.textContent = floatText;
     if (isAuthorPage && (!authorBtn || !authorBtn.isConnected)) {
-      authorBtn = mkFloat('⬇ 下载作者全部视频', 132, scanAuthor);
+      authorBtn = mkFloat('⬇ 下载作者上传的视频', 132, scanAuthor);
+    }
+    if (isVideoPage && (!blockBtn || !blockBtn.isConnected)) {
+      var curKey = viewkeyOf(location.href);
+      blockBtn = mkFloat(isVideoBlocked(curKey) ? '✕ 已屏蔽此片' : '✕ 屏蔽这个视频',
+        188, function () {
+          toggleVideoBlock({ key: curKey,
+            title: document.title.replace(/\s*-\s*Pornhub.*$/i, '').trim(),
+            url: location.href });
+          blockBtn.textContent = isVideoBlocked(curKey)
+            ? '✕ 已屏蔽此片' : '✕ 屏蔽这个视频';
+        });
     }
     if (isVideoPage && (!authorBtn || !authorBtn.isConnected)) {
       authorBtn = mkFloat('⬇ 下载这个视频', 132, function () {
