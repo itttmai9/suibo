@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.3
+// @version      0.2.4
 // @description  批量/单个下载转随播；分类全量自动识别/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片开关；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -749,11 +749,13 @@
   // 网站封面是懒加载：真图在 data-src 等属性里，src 是占位/空。
   // 滚动没触发或被我们的重判打断时封面一直黑。主动把真图填回 src。
   function lazyUrlOf(img) {
+    // 注意 data-mediabook 是预览视频(mp4)不是封面图，绝不能填进 img.src，
+    // 填了封面就碎、预览也出不来
     var attrs = ['data-src', 'data-thumb_url', 'data-thumb-url', 'data-image',
-      'data-original', 'data-lazy-src', 'data-mediabook'];
+      'data-original', 'data-lazy-src'];
     for (var i = 0; i < attrs.length; i++) {
       var v = img.getAttribute(attrs[i]);
-      if (v && /^https?:\/\//.test(v)) return v;
+      if (v && /^https?:\/\//.test(v) && !/\.(mp4|webm|m3u8)(\?|$)/i.test(v)) return v;
     }
     var ss = img.getAttribute('data-srcset') || img.getAttribute('srcset') || '';
     var m = ss.match(/https?:\/\/[^\s,]+/);
@@ -945,7 +947,8 @@
     var pending = inList(pendingAuthors, info.author);
     // 封面条挂在封面图所在的容器上，不挂整张卡片底部：
     // 卡片含标题/作者时条会沉到标题下面，看着就像没出现
-    var img = $('img, video', card);
+    // 预览时卡片里会多一个 video，封面条仍按封面图定位，别跟着预览跑
+    var img = $('img', card) || $('video', card);
     var wrap = card;
     if (img && img.parentElement && img.parentElement !== card &&
         card.contains(img.parentElement)) wrap = img.parentElement;
@@ -1093,6 +1096,33 @@
   function hasViewkey(elm) {
     return !!(elm.querySelector && elm.querySelector('a[href*="viewkey="]'));
   }
+  /* 卡片封面预览：点/摸封面时网站在卡片里塞一个预览 <video>
+     （mediabook），藏掉封面图只播预览。旧版广告规则把这个 video
+     当视频广告：它在 viewkey 链接里面/旁边，hasViewkey 只查子孙
+     查不到祖先链接，于是整块封面被藏，只剩下面标题。
+     判定：在 viewkey 链接内，或近旁祖先只装这一个视频的卡片里，
+     或带 mediabook/preview 标记的，都是预览不是广告 */
+  function isCardPreviewVideo(v) {
+    if (!v || v.tagName !== 'VIDEO') return false;
+    var mark = (v.className && typeof v.className === 'string' ? v.className : '') +
+      ' ' + (v.id || '');
+    if (/mediabook|preview/i.test(mark)) return true;
+    if (v.closest && v.closest('a[href*="viewkey="]')) return true;
+    var node = v;
+    for (var i = 0; i < 5 && node.parentElement; i++) {
+      node = node.parentElement;
+      if (node === document.body) break;
+      var keys = {};
+      $$('a[href*="viewkey="]', node).forEach(function (a) {
+        var k = viewkeyOf(a.getAttribute('href'));
+        if (k) keys[k] = 1;
+      });
+      var n = Object.keys(keys).length;
+      if (n === 1) return true;
+      if (n > 1) return false;
+    }
+    return false;
+  }
   function hostOf(url) {
     try { return new URL(url, location.href).hostname.toLowerCase(); }
     catch (e) { return ''; }
@@ -1225,8 +1255,10 @@
       }
     });
     // 5) 不在播放器里、旁边没有真视频链接的自动播放视频 = 视频广告
+    //    卡片封面预览 video 不是广告，绝不能藏（藏了只剩标题）
     if (!isVideoPage) {
       $$('video').forEach(function (v) {
+        if (isCardPreviewVideo(v)) return;
         var block = adBlockOf(v);
         if (!hasViewkey(block)) mark(block);
       });
@@ -1880,6 +1912,8 @@
       for (var j = 0; j < nodes.length; j++) {
         var n = nodes[j];
         if (isOwnNode(n)) continue;
+        // 封面预览 video 塞进来不算新内容，别触发重判打断预览
+        if (n.tagName === 'VIDEO' && isCardPreviewVideo(n)) continue;
         if (n.matches && n.matches('a[href*="viewkey="], iframe, video')) {
           return true;
         }
