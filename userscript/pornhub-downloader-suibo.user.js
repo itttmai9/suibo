@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.9
+// @version      0.2.10
 // @description  作者批量只下他上传的（不含标记/出演）；批量/单个下载转随播；分类全量自动识别/作者屏蔽、单视频屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片/VR/付费开关、关键词过滤；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -9,6 +9,8 @@
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @updateURL    https://raw.githubusercontent.com/itttmai9/suibo/main/userscript/pornhub-downloader-suibo.user.js
+// @downloadURL  https://raw.githubusercontent.com/itttmai9/suibo/main/userscript/pornhub-downloader-suibo.user.js
 // @connect      *
 // ==/UserScript==
 
@@ -333,7 +335,7 @@
       if (!it || typeof it !== 'object') return;
       var page = it.page || it.url || it.href || it.link || '';
       var ids = new Set();
-      [it.id, it.viewkey, it.key, it.videoId, it.pageId].forEach(function (x) {
+      (Array.isArray(it.ids)?it.ids:[]).concat([it.id, it.viewkey, it.key, it.videoId, it.pageId]).forEach(function (x) {
         if (x != null && x !== '') ids.add(String(x).toLowerCase());
       });
       var urlId = idFromUrl(page);
@@ -375,6 +377,7 @@
       if (entry.sizeBytes && entry.durationSec) sizeItems.push(entry);
       if (entry.dhash) hashItems.push(entry);
     });
+    if (raw && raw.v === 2 && Array.isArray(raw.keys)) raw.keys.forEach(function(k){ var id=String(k).toLowerCase(); if(id && !byId.has(id)) byId.set(id,{ids:new Set([id])}); });
     suiboDoneCache = {
       items: norm, byId: byId, byAuthorTitle: byAuthorTitle, byTitle: byTitle,
       tokenIndex: tokenIndex, sizeItems: sizeItems, hashItems: hashItems
@@ -389,15 +392,15 @@
   // 名单为空（可能还没同步好）先不清，下次打开再清。
   var pruneTried = false;
   function pruneFalseDone(done) {
-    if (pruneTried || !done.items.length) return;
+    if (pruneTried || !done.byId.size) return;
     pruneTried = true;
-    if (load('phdl_done_pruned_v029', 0)) return;
+    if (load('phdl_done_pruned_v0210', 0)) return;
     var before = doneSet.size;
     doneSet = new Set(Array.from(doneSet).filter(function (k) {
       return done.byId.has(String(k).toLowerCase());
     }));
     if (doneSet.size !== before) saveDone();
-    save('phdl_done_pruned_v029', 1);
+    save('phdl_done_pruned_v0210', 1);
   }
 
   function durationClose(a, b) { // ±3 秒或 1%
