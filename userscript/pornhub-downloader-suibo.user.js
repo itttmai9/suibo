@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.7
+// @version      0.2.8
 // @description  作者批量只下他上传的（不含标记/出演）；批量/单个下载转随播；分类全量自动识别/作者屏蔽、单视频屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片/VR/付费开关、关键词过滤；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -1590,7 +1590,11 @@
       if (idx + 1 < chunks.length) setTimeout(function () { sendChunk(idx + 1); }, 1500);
     };
     sendChunk(0);
-    toast('已转到随播（' + items.length + ' 个）' +
+    var estMin = 0;
+    items.forEach(function (it) { if (it.durationSec > 0) estMin += it.durationSec / 60; });
+    var estTxt = estimateSizeText(estMin, quality);
+    toast('已转到随播（' + items.length + ' 个' +
+      (estTxt ? '，' + qualityLabel(quality) + '预估 ' + estTxt.replace(/^约 /, '') : '') + '）' +
       (skipped ? '，已下载跳过 ' + skipped + ' 个' : '') +
       (blockedSkipped ? '，屏蔽跳过 ' + blockedSkipped + ' 个' : ''));
     applyBlocking();
@@ -1645,6 +1649,24 @@
   }
   function sectionTitle(t) {
     return el('div', 'font-weight:700;margin:14px 0 8px;color:#ff9000', t);
+  }
+  // 下载前大小预估（照 XVideos 那套）：按时长 × 清晰度码率估，
+  // 给区间不给假精确数。码率经验值 MB/分钟：最高约 25、720p 约 15、
+  // 低清约 8，区间 ±30%。Pornhub 720p 码率相近，直接沿用。
+  function qualityPerMinuteMb(q) {
+    return q === '720' ? 15 : (q === 'low' ? 8 : 25);
+  }
+  function qualityLabel(q) {
+    return q === '720' ? '720p' : (q === 'low' ? '低清' : '最高');
+  }
+  function estimateSizeText(minutes, q) {
+    if (!(minutes > 0)) return '';
+    var mid = minutes * qualityPerMinuteMb(q);
+    var lo = mid * 0.7, hi = mid * 1.3;
+    if (hi >= 1024) {
+      return '约 ' + (lo / 1024).toFixed(1) + '–' + (hi / 1024).toFixed(1) + ' GB';
+    }
+    return '约 ' + Math.max(1, Math.round(lo)) + '–' + Math.round(hi) + ' MB';
   }
   function qualityRow(onChange) {
     var row = el('div', 'display:flex;gap:8px;align-items:center;flex-wrap:wrap');
@@ -2091,7 +2113,28 @@
       '-webkit-overflow-scrolling:touch');
     var countLine = el('div', 'margin-top:8px;color:#ffb84d');
     function refresh() {
-      countLine.textContent = '已选 ' + selected.size + ' / ' + all.length + ' 个';
+      var totalMin = 0, unknownDur = 0;
+      all.forEach(function (v) {
+        if (!selected.has(v.key)) return;
+        if (v.durationSec > 0) totalMin += v.durationSec / 60;
+        else unknownDur++;
+      });
+      var durText = '';
+      if (totalMin >= 60) durText = '，总时长约 ' + (totalMin / 60).toFixed(1) + ' 小时';
+      else if (totalMin > 0) durText = '，总时长约 ' + Math.round(totalMin) + ' 分钟';
+      var sizeText = '';
+      if (totalMin > 0) {
+        sizeText = '；' + qualityLabel(quality) + '预估 ' +
+          estimateSizeText(totalMin, quality).replace(/^约 /, '');
+      }
+      if (unknownDur > 0) sizeText += '（另有 ' + unknownDur + ' 个没时长，没算进去）';
+      countLine.textContent = '已选 ' + selected.size + ' / ' + all.length + ' 个' +
+        durText + sizeText;
+      // 每卡预估跟当前清晰度走，换清晰度马上变
+      $$('.phdl-est', list).forEach(function (n) {
+        var mins = parseFloat(n.dataset.minutes) || 0;
+        n.textContent = estimateSizeText(mins, quality);
+      });
       $$('.phdl-batch-card', list).forEach(function (card) {
         var on = selected.has(card.dataset.key);
         card.style.borderColor = on ? '#ff9000' : '#333';
@@ -2143,8 +2186,14 @@
       }
       card.appendChild(cover);
       card.appendChild(el('div',
-        'padding:8px;font-size:12px;line-height:1.35;height:34px;flex:0 0 auto;' +
+        'padding:8px 8px 0;font-size:12px;line-height:1.35;height:34px;flex:0 0 auto;' +
         'box-sizing:content-box;overflow:hidden', v.title));
+      var estLine = el('div',
+        'padding:2px 8px 8px;font-size:11px;color:#ffb84d;flex:0 0 auto');
+      estLine.className = 'phdl-est';
+      estLine.dataset.minutes = String((v.durationSec || 0) / 60);
+      estLine.textContent = estimateSizeText((v.durationSec || 0) / 60, quality);
+      card.appendChild(estLine);
       card.onclick = function () {
         if (selected.has(v.key)) selected.delete(v.key); else selected.add(v.key);
         refresh();
@@ -2190,8 +2239,13 @@
       sendToSuibo(items);
     };
     var closeBtn = chip('收起', false, closePanel);
-    openPanel([head, qualityRow(function () { showBatch(all); }), controls, list,
-      countLine, dlBtn, closeBtn]);
+    var qWrap = el('div', '');
+    var renderQ = function () {
+      qWrap.innerHTML = '';
+      qWrap.appendChild(qualityRow(function () { renderQ(); refresh(); }));
+    };
+    renderQ();
+    openPanel([head, qWrap, controls, list, countLine, dlBtn, closeBtn]);
     refresh();
   }
 
