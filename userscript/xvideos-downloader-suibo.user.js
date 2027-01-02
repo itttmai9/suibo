@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.76
+// @version      3.9.77
 // @description  批量/单个下载转随播；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
@@ -819,7 +819,7 @@
     if (document.getElementById('xvdl-hide-css')) return;
     var style = document.createElement('style');
     style.id = 'xvdl-hide-css';
-    style.textContent = '[data-xv-blocked],[data-xv-ad-hidden],[data-xv-promo-hidden],[data-xv-red-promo-hidden],[data-xv-menu-hidden]{display:none !important;' +
+    style.textContent = '[data-xv-blocked],[data-xv-held],[data-xv-ad-hidden],[data-xv-promo-hidden],[data-xv-red-promo-hidden],[data-xv-menu-hidden]{display:none !important;' +
       'height:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important}' +
       '';
     (document.head || document.documentElement).appendChild(style);
@@ -918,6 +918,7 @@
   var extrasLastRun = 0, extrasSettingsVersion = -1, lastRedPromoHidden = 0;
   var extrasTimer = null;
   var suppressInfiniteUntil = 0; // 锚点校正的程序滚动别触发加载下一页
+  var homeVisibleTarget = 20; // 主页可见硬上限：补到20立刻停，用户滚到底才放行下一批20
   var cardTextCache = typeof WeakMap === 'function' ? new WeakMap() : new Map();
   var applyingBlocking = false, applyBlockingPending = false;
   function applyBlocking() {
@@ -1232,8 +1233,9 @@
       }
       break;
     }
-    // 以前的无限滚动：屏蔽后页面变短/已接近底部就自动补下一页，
-    // 不等用户再滚（用户 2027-01-02：恢复以前版本行为）
+    // 主页硬上限20可见：整批插入/分类后判都会冲过20，
+    // 超出的先暂存（data-xv-held），可见掉下来再放出来补齐
+    safe(enforceHomeVisibleCap, 'homeCap');
     if (typeof infiniteNext === 'string') scheduleInfiniteCheck();
     if (blockBtn) {
       var totalHidden = hiddenOnPage + hiddenAdsOnPage + redPromoHidden;
@@ -4024,8 +4026,48 @@
       // 分类还没判完的卡也算可见：它就摆在屏幕上。以前不算，
       // 判定慢时明明满屏视频却以为不足20，无休止补页（用户报）
       if (!b.hasAttribute('data-xv-blocked') &&
+          !b.hasAttribute('data-xv-held') &&
           !b.hasAttribute('data-xv-ad-hidden')) n++;
     }
+    return n;
+  }
+  function isHomePage() {
+    return location.pathname === '/' || /^\/new\/\d+\/?$/.test(location.pathname);
+  }
+  // 主页可见硬上限（用户 2027-01-02：有20个就停止，现在还是超）：
+  // 一页整批插入、分类异步判定都会让可见冲过20，所以超出的卡
+  // 先暂存隐藏；可见被屏蔽掉到上限以下时，先放暂存的补齐，
+  // 不够才抓下一页。待下作者的卡优先保留显示，别被暂存藏掉。
+  function enforceHomeVisibleCap() {
+    var held = document.querySelectorAll('.thumb-block[data-xv-held]');
+    if (!isHomePage() || !blockSettings().infiniteScroll) {
+      held.forEach(function (b) { delete b.dataset.xvHeld; });
+      return;
+    }
+    var candidates = [];
+    document.querySelectorAll('.thumb-block').forEach(function (b, idx) {
+      if (b.hasAttribute('data-xv-blocked') ||
+          b.hasAttribute('data-xv-ad-hidden')) {
+        delete b.dataset.xvHeld;
+        return;
+      }
+      candidates.push({ b: b, idx: idx,
+        pending: b.querySelector('.xv-pending-badge') ? 0 : 1 });
+    });
+    candidates.sort(function (x, y) {
+      return x.pending - y.pending || x.idx - y.idx;
+    });
+    candidates.forEach(function (c, i) {
+      if (i < homeVisibleTarget) delete c.b.dataset.xvHeld;
+      else c.b.dataset.xvHeld = '1';
+    });
+  }
+  function heldVisibleCount() {
+    var n = 0;
+    document.querySelectorAll('.thumb-block[data-xv-held]').forEach(function (b) {
+      if (!b.hasAttribute('data-xv-blocked') &&
+          !b.hasAttribute('data-xv-ad-hidden')) n++;
+    });
     return n;
   }
   function checkInfiniteScroll(fromUserScroll) {
@@ -4042,27 +4084,26 @@
       }
       return;
     }
-    // 主页可见满 20 个就别自动滚/补页了（用户 2027-01-02）：
-    // 不足 20 才自动补到 20；满了只有用户自己滚到底才再加载一页。
-    // 分类还没判完的卡不算数：它们随时可能被藏。
-    var settledVisible = settledVisibleCount(20);
-    if (settledVisible >= 20 && !fromUserScroll) return;
+    // 硬上限：主页可见到20立刻停，补页和预取都停（用户 2027-01-02）。
+    // 只有用户自己滚到底，才放行下一批20（上限+20，先放暂存卡，
+    // 不够才抓页）；看门狗/自动检查永远不放行下一批。
+    enforceHomeVisibleCap();
+    var target = isHomePage() ? homeVisibleTarget : 20;
+    var settledVisible = settledVisibleCount(target);
     if (!nearPageBottom()) infiniteBottomArmed = true;
-    if (settledVisible >= 20 && fromUserScroll && nearPageBottom()) {
-      // 到底只加载一页：插入新卡/锚点校正都会再触发滚动事件，
-      // 以前每次都当用户滚到底，无休止翻页。离开底部才再武装。
-      if (!infiniteBottomArmed) return;
+    if (settledVisible >= target) {
+      if (!fromUserScroll || !nearPageBottom()) return; // 满20停，不预取
+      if (!infiniteBottomArmed) return; // 到底只放行一批，离开底部再武装
       infiniteBottomArmed = false;
-    }
-    if (!nearPageBottom() && settledVisible >= 20) {
-      // 还没到底但离底部不远：先把下一页抓回来放着（只抓不插），
-      // 真滚到底时直接插入，不用现等网络
-      if (document.documentElement.scrollHeight -
-          (window.scrollY + window.innerHeight) < 3000) {
-        refreshInfiniteNext();
-        prefetchInfiniteNext();
+      infiniteChain = 0;
+      infiniteCooldownUntil = 0;
+      if (isHomePage()) {
+        homeVisibleTarget += 20;
+        target = homeVisibleTarget;
+        enforceHomeVisibleCap(); // 先放暂存的，不够下面才抓页
+        settledVisible = settledVisibleCount(target);
+        if (settledVisible >= target) return;
       }
-      return;
     }
     if (Date.now() < infiniteCooldownUntil) return;
     if (infiniteLoading && infiniteLoadingSince &&
@@ -4074,7 +4115,7 @@
     if (!refreshInfiniteNext()) return;
     // 自动连翻上限 8 页就停：以前看门狗每 1.5 秒把计数清零，
     // 屏蔽重时可见一直不足 20，就无休止抓页（用户报）。
-    // 停下后只有用户真下滑/触摸滑动才恢复额度（见滚动监听）。
+    // 停下后只有用户滚到底放行下一批时才恢复额度（见上面）。
     if (infiniteChain >= 8 && !infiniteLoading) return;
     loadNextPage();
   }
@@ -4084,6 +4125,8 @@
     infiniteLastUrl = '';
     infiniteLoadingSince = 0;
     infiniteChain = 0;
+    homeVisibleTarget = 20; // 回主页重新从20可见算起
+    infiniteBottomArmed = true;
     infiniteVisited = new Set([location.href.split('#')[0]]);
     if (isVideoPage || isCategoryLikePage()) { infiniteNext = ''; return; }
     infiniteNext = nextPageUrl(document, location.href);
@@ -4091,31 +4134,17 @@
     if (!infiniteListenerOn) {
       infiniteListenerOn = true;
       var lastScrollCheck = 0;
-      var lastScrollY = 0;
-      // 只有真往下滑（位置真的变大）才恢复连翻额度：插入新卡/
-      // 布局变化触发的 scroll 事件位置没变，以前也清零计数，
-      // 自动连翻永远到不了上限
-      var noteUserScroll = function () {
-        var y = window.scrollY || 0;
-        if (y > lastScrollY + 50) {
-          infiniteChain = 0;
-          infiniteCooldownUntil = 0;
-        }
-        lastScrollY = y;
-      };
-      // 页面太短滑不动时，手指滑动本身也算用户想继续看
+      // 以前任意下滑/触摸都清零连翻额度：用户正常翻看时额度
+      // 一直恢复，补页停不下来。现在额度只在滚到底放行
+      // 下一批20时恢复（checkInfiniteScroll 里）。
+      // 页面太短滑不动、已经到底时，手指滑动算到底意图。
       ['touchmove', 'wheel'].forEach(function (ev) {
         window.addEventListener(ev, function () {
-          if (infiniteChain >= 8) {
-            infiniteChain = 0;
-            infiniteCooldownUntil = 0;
-            scheduleInfiniteCheck();
-          }
+          if (nearPageBottom()) checkInfiniteScroll(true);
         }, { passive: true });
       });
       window.addEventListener('scroll', function () {
         if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
-        noteUserScroll();
         // 滚动事件一秒几十次、卡片上千张时每次全扫很卡，节流到 100ms
         var nowS = Date.now();
         if (nowS - lastScrollCheck < 100) return;
@@ -4124,7 +4153,6 @@
       }, { passive: true });
       document.addEventListener('scroll', function () {
         if (Date.now() < suppressInfiniteUntil) { scheduleInfiniteCheck(); return; }
-        noteUserScroll();
         var nowS2 = Date.now();
         if (nowS2 - lastScrollCheck < 100) return;
         lastScrollCheck = nowS2;
@@ -4226,6 +4254,10 @@
     });
   }
   function prefetchInfiniteNext() {
+    // 主页不预取：到20补页和预取都停，没到20直接抓页补，
+    // 预取只会让抓取跑到可见上限前面去
+    if (isHomePage()) return;
+    if (settledVisibleCount(20) >= 20) return;
     if (!infiniteNext || infiniteLoading || isCategoryLikePage() ||
         !blockSettings().infiniteScroll) return;
     if (infinitePrefetch && infinitePrefetch.url === infiniteNext &&
@@ -4241,7 +4273,12 @@
     // 靠连翻链上限（模块级 infiniteChain）和 visited 去重防失控。
     if (isCategoryLikePage() || infiniteLoading || !infiniteNext) return;
     if (!blockSettings().infiniteScroll) return;
-    if (infiniteChain >= 8) return; // 自动连翻上限 8 页，用户真下滑后重置
+    // 硬门：可见已到上限（主页20/下一批目标）就不抓页，
+    // 连翻定时器/看门狗绕过检查直接调进来也挡住
+    enforceHomeVisibleCap();
+    var loadTarget = isHomePage() ? homeVisibleTarget : 20;
+    if (settledVisibleCount(loadTarget) >= loadTarget) return;
+    if (infiniteChain >= 8) return; // 自动连翻上限 8 页，滚到底放行下一批才重置
     if (infiniteVisited.has(infiniteNext)) {
       // 已抓过就往后推一页接着抓，别永久停住
       var skip = deriveNextFromUrl(infiniteNext);
@@ -4331,29 +4368,25 @@
           addedBlocks.forEach(function (b) { activateLazyImages(b); });
         }, 800);
         var visibleNew = addedBlocks.filter(function (b) {
-          return !b.hasAttribute('data-xv-blocked');
-        }).length;
-        var settledNew = addedBlocks.filter(function (b) {
           return !b.hasAttribute('data-xv-blocked') &&
-            !b.hasAttribute('data-xv-cat-pending');
+            !b.hasAttribute('data-xv-held');
         }).length;
         var pageMatch = url.match(/\/(\d+)\/?(?:\?.*)?$/);
         showToast('已加载下一页' + (pageMatch
           ? '（第 ' + (parseInt(pageMatch[1], 10) + 1) + ' 页）' : '') +
           '，新增 ' + added + ' 个' +
           (visibleNew < added ? '（屏蔽了 ' + (added - visibleNew) + ' 个）' : ''));
-        // 新增已判定的可见太少（大多被屏蔽/分类还没判完）立刻再翻
-        // 一页补，不等 350ms；同时预取再下一页，网络和插入重叠跑。
-        // 连翻上限 20 页（屏蔽上千时一页可见没几个），用户滚动重置。
-        var settledTotal = settledVisibleCount(20);
-        if (infiniteNext && settledTotal < 20) {
-          infiniteLoading = false; // 本页已插入，放行预取/连翻（token 防旧回调误清）
-          prefetchInfiniteNext();
-        }
-        // 可见满 20 就停，不连翻；用户滚到底会再触发一页
-        if (infiniteNext && infiniteChain < 8 && settledTotal < 20) {
+        // 还没补到上限才连翻下一页；到20立刻停，预取也停。
+        // 不提前清 infiniteLoading：以前提前放行，看门狗和连翻
+        // 定时器会并行各抓一页，可见直接冲过20（实测36）。
+        var chainTarget = isHomePage() ? homeVisibleTarget : 20;
+        var settledTotal = settledVisibleCount(chainTarget);
+        if (infiniteNext && infiniteChain < 8 && settledTotal < chainTarget) {
           setTimeout(function () {
-            if (gen === infiniteGeneration) loadNextPage();
+            if (gen !== infiniteGeneration) return;
+            // 执行前复查：这50ms里分类判定/暂存放行可能已补满
+            enforceHomeVisibleCap();
+            if (settledVisibleCount(chainTarget) < chainTarget) loadNextPage();
           }, 50);
         }
       } else if (doc.querySelectorAll('.thumb-block').length &&
@@ -4361,7 +4394,9 @@
           !infiniteVisited.has(following) && validNextUrl(following)) ||
           (following = deriveNextFromUrl(url),
            following && !infiniteVisited.has(following) &&
-           validNextUrl(following))) && infiniteChain < 8) {
+           validNextUrl(following))) && infiniteChain < 8 &&
+          settledVisibleCount(isHomePage() ? homeVisibleTarget : 20) <
+            (isHomePage() ? homeVisibleTarget : 20)) {
         // 整页都是已有的（首页排行变动、翻了上千张后重复页常见）：
         // 以前直接清掉 infiniteNext 永久停住，到底只剩 Show more。
         // 现在跳过这一页接着抓后面的，连跳也算进连翻计数防死循环。
