@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.2
+// @version      0.2.3
 // @description  批量/单个下载转随播；分类全量自动识别/作者屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片开关；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -766,14 +766,23 @@
       var placeholder = !cur || /^data:/.test(cur) ||
         /placeholder|blank|loading|1x1|spacer/i.test(cur) ||
         (img.complete && img.naturalWidth === 0);
-      if (real && placeholder && cur !== real) {
+      // 同一张图只填一次：反复重设 src 会让封面反复重载闪烁，
+      // 也会跟网站自己的预览图切换打架（画面闪）
+      if (real && placeholder && cur !== real &&
+          (img.dataset.phdlThumb !== real ||
+           Date.now() - (+img.dataset.phdlThumbAt || 0) > 5000)) {
+        img.dataset.phdlThumb = real;
+        img.dataset.phdlThumbAt = String(Date.now());
         img.removeAttribute('loading');
         img.src = real;
       }
-      if (real || cur) {
+      if ((real || cur) && img.style.opacity !== '1') {
         // 懒加载淡入没触发时 opacity 会一直是 0，看着就是黑块
         if (getComputedStyle(img).opacity === '0') img.style.opacity = '1';
-        if (getComputedStyle(img).visibility === 'hidden') img.style.visibility = 'visible';
+        if (img.style.visibility !== 'visible' &&
+            getComputedStyle(img).visibility === 'hidden') {
+          img.style.visibility = 'visible';
+        }
       }
     });
     $$('video', card).forEach(function (v) {
@@ -952,12 +961,19 @@
       try {
         var ir = img.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
         if (!ir.height || !wr.height) return;
-        bar.style.bottom = Math.max(0, wr.bottom - ir.bottom) + 'px';
-        bar.style.left = Math.max(0, ir.left - wr.left) + 'px';
-        bar.style.right = Math.max(0, wr.right - ir.right) + 'px';
+        // 值没变就不写 style：每轮重写会逼浏览器反复排版，画面闪
+        function setPx(elm, prop, val) {
+          val = Math.round(val);
+          if (Math.abs((parseFloat(elm.style[prop]) || 0) - val) > 1) {
+            elm.style[prop] = val + 'px';
+          }
+        }
+        setPx(bar, 'bottom', Math.max(0, wr.bottom - ir.bottom));
+        setPx(bar, 'left', Math.max(0, ir.left - wr.left));
+        setPx(bar, 'right', Math.max(0, wr.right - ir.right));
         (badges || []).forEach(function (b, i) {
-          b.style.top = Math.max(0, ir.top - wr.top) + 6 + i * 26 + 'px';
-          b.style.left = Math.max(0, ir.left - wr.left) + 6 + 'px';
+          setPx(b, 'top', Math.max(0, ir.top - wr.top) + 6 + i * 26);
+          setPx(b, 'left', Math.max(0, ir.left - wr.left) + 6);
         });
       } catch (e) {}
     }
@@ -975,6 +991,7 @@
         'padding:2px 8px;border-radius:99px;font:700 11px sans-serif;' +
         'color:#000;background:' + bg, text);
       badge.className = 'phdl-badge';
+      badge.dataset.phdlOwn = '1';
       if (title) badge.title = title;
       wrap.appendChild(badge);
       badges.push(badge);
@@ -992,6 +1009,7 @@
     if (pending && !done) addBadge('待下', '#ff9000');
     var bar = el('div', BAR_CSS);
     bar.className = 'phdl-bar';
+    bar.dataset.phdlOwn = '1';
     if (info.author) {
       bar.appendChild(barBtn('⊘', '屏蔽', inList(blockedAuthors, info.author), function () {
         toggleAuthor('block', info.author);
@@ -1068,7 +1086,8 @@
     var st = document.createElement('style');
     st.id = 'phdl-hide-css';
     st.textContent = '[data-phdl-ad-hidden],[data-phdl-shorts-hidden],' +
-      '[data-phdl-empty-hidden]{display:none !important}';
+      '[data-phdl-empty-hidden],[data-phdl-cell-hidden]' +
+      '{display:none !important}';
     (document.head || document.documentElement).appendChild(st);
   }
   function hasViewkey(elm) {
@@ -1097,15 +1116,82 @@
     }
     return best;
   }
+  /* 差分打标：只增删真正变化的标记。旧版每轮先全部取消再重新打，
+     广告/短片/空区在两轮之间反复显隐，就是画面闪的来源之一 */
+  var railExpansions = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+  function widthOf(elm) {
+    try {
+      var r = elm.getBoundingClientRect();
+      if (r && r.width) return r.width;
+    } catch (e) {}
+    return elm.offsetWidth || 0;
+  }
+  /* 藏掉的是右侧广告栏这类布局列时，主内容列还是原来的一半宽，
+     右边就剩一大块黑（卡片只占左半边）。把主列撑满，取消隐藏时还原 */
+  function expandSiblings(hiddenEl) {
+    var parent = hiddenEl.parentElement;
+    if (!parent || parent === document.body || !railExpansions) return;
+    if (railExpansions.has(hiddenEl)) return;
+    var kids = Array.prototype.slice.call(parent.children);
+    if (kids.length < 2 || kids.length > 4) return;
+    // 只处理布局列（广告栏），不碰卡片网格的格子，免得把卡片撑乱
+    if (/^(UL|OL)$/.test(parent.tagName) || hiddenEl.tagName === 'LI') return;
+    var pw = widthOf(parent), hw = widthOf(hiddenEl);
+    if (!pw || !hw || hw < pw * 0.25) return;
+    var pd = '';
+    try { pd = getComputedStyle(parent).display || ''; } catch (e) {}
+    var saved = [];
+    kids.forEach(function (kid) {
+      if (kid === hiddenEl) return;
+      if (kid.dataset && (kid.dataset.phdlAdHidden ||
+          kid.dataset.phdlShortsHidden || kid.dataset.phdlEmptyHidden)) return;
+      if (kid.tagName === 'LI' || !hasViewkey(kid)) return;
+      var kw = widthOf(kid);
+      if (!kw || kw >= pw * 0.82) return;
+      saved.push({ elm: kid, css: kid.style.cssText });
+      if (/grid/.test(pd)) {
+        saved.push({ elm: parent, css: parent.style.cssText });
+        parent.style.gridTemplateColumns = '1fr';
+      }
+      kid.style.flex = '1 1 auto';
+      kid.style.width = '100%';
+      kid.style.maxWidth = '100%';
+      kid.style.float = 'none';
+    });
+    if (saved.length) railExpansions.set(hiddenEl, saved);
+  }
+  function restoreSiblings(hiddenEl) {
+    if (!railExpansions || !railExpansions.has(hiddenEl)) return;
+    railExpansions.get(hiddenEl).forEach(function (x) {
+      if (x.elm && x.elm.isConnected) x.elm.style.cssText = x.css;
+    });
+    railExpansions.delete(hiddenEl);
+  }
+  function applyHiddenMarks(attr, dataKey, desired, expand) {
+    var want = [];
+    (desired || []).forEach(function (n) {
+      if (n && want.indexOf(n) === -1) want.push(n);
+    });
+    $$('[' + attr + ']').forEach(function (n) {
+      if (want.indexOf(n) === -1) {
+        delete n.dataset[dataKey];
+        restoreSiblings(n);
+      }
+    });
+    want.forEach(function (n) {
+      if (!n.dataset[dataKey]) {
+        if (expand) expandSiblings(n);
+        n.dataset[dataKey] = '1';
+      }
+    });
+  }
   function hideAds() {
     ensureHideCss();
-    $$('[data-phdl-ad-hidden]').forEach(function (n) {
-      delete n.dataset.phdlAdHidden;
-    });
+    var desired = [];
     function mark(elm) {
       if (!elm || elm === document.body) return;
       if (hasViewkey(elm)) return;
-      elm.dataset.phdlAdHidden = '1';
+      if (desired.indexOf(elm) === -1) desired.push(elm);
     }
     // 1) 外站 iframe 基本都是广告
     $$('iframe[src]').forEach(function (f) {
@@ -1145,14 +1231,16 @@
         if (!hasViewkey(block)) mark(block);
       });
     }
+    applyHiddenMarks('data-phdl-ad-hidden', 'phdlAdHidden', desired, true);
   }
   // 短片区：标题「短片/Shorties」所在的整块，或 /shorties/ 链接的卡片
   function applyShorts() {
     ensureHideCss();
-    $$('[data-phdl-shorts-hidden]').forEach(function (n) {
-      delete n.dataset.phdlShortsHidden;
-    });
-    if (!settings.hideShorts) return;
+    var desired = [];
+    if (!settings.hideShorts) {
+      applyHiddenMarks('data-phdl-shorts-hidden', 'phdlShortsHidden', desired);
+      return;
+    }
     $$('h1, h2, h3, div, span, a').forEach(function (n) {
       if (n.children.length > 2) return;
       var t = (n.textContent || '').replace(/\s+/g, ' ').trim();
@@ -1169,18 +1257,18 @@
         if (heads.length) break;
         if (hasViewkey(node) || node.querySelector('a[href*="/shorties/"]')) best = node;
       }
-      if (best) best.dataset.phdlShortsHidden = '1';
+      if (best && desired.indexOf(best) === -1) desired.push(best);
     });
     $$('a[href*="/shorties/"]').forEach(function (a) {
       var card = cardContainer(a);
-      if (card && card !== document.body) card.dataset.phdlShortsHidden = '1';
+      if (card && card !== document.body &&
+          desired.indexOf(card) === -1) desired.push(card);
     });
+    applyHiddenMarks('data-phdl-shorts-hidden', 'phdlShortsHidden', desired);
   }
   // 推荐区这类整块卡片都被屏蔽时，把整块收起，不留一大片空白
   function collapseEmptySections(infos) {
-    $$('[data-phdl-empty-hidden]').forEach(function (n) {
-      delete n.dataset.phdlEmptyHidden;
-    });
+    var desired = [];
     var byAncestor = [];
     infos.forEach(function (info) {
       var node = info.card;
@@ -1196,10 +1284,43 @@
     });
     byAncestor.forEach(function (x) {
       if (x.total >= 2 && x.hidden === x.total &&
-          x.node.querySelector('h1, h2, h3')) {
-        x.node.dataset.phdlEmptyHidden = '1';
+          x.node.querySelector('h1, h2, h3') &&
+          desired.indexOf(x.node) === -1) {
+        desired.push(x.node);
       }
     });
+    applyHiddenMarks('data-phdl-empty-hidden', 'phdlEmptyHidden', desired);
+  }
+  /* 卡片藏了但它所在的格子（li / 网格格）还留着，就会占着半边
+     空位、后面的卡片补不上来，看着像只剩左半边。格子里没有
+     其他可见视频时，连格子一起藏 */
+  function hideCellsOfHiddenCards(infos) {
+    ensureHideCss();
+    var desired = [];
+    var hiddenCards = infos.filter(function (i) {
+      return i.card.style.display === 'none';
+    }).map(function (i) { return i.card; });
+    hiddenCards.forEach(function (card) {
+      var node = card;
+      for (var i = 0; i < 5 && node.parentElement; i++) {
+        node = node.parentElement;
+        if (node === document.body) break;
+        var parent = node.parentElement;
+        if (!parent) break;
+        var pd = '';
+        try { pd = getComputedStyle(parent).display || ''; } catch (e) {}
+        var isCell = node.tagName === 'LI' || /grid/.test(pd) ||
+          (/flex/.test(pd) &&
+            getComputedStyle(parent).flexWrap === 'wrap');
+        if (!isCell) continue;
+        var otherVisible = $$('a[href*="viewkey="]', node).some(function (a) {
+          return !hiddenCards.some(function (c) { return c.contains(a); });
+        });
+        if (!otherVisible && desired.indexOf(node) === -1) desired.push(node);
+        break;
+      }
+    });
+    applyHiddenMarks('data-phdl-cell-hidden', 'phdlCellHidden', desired);
   }
 
   /* ---------- 屏蔽判定 ---------- */
@@ -1230,7 +1351,11 @@
           }
         }
         // 疑似重复不隐藏；强命中按上面的 done 规则隐藏（作者主页只标不藏）
-        info.card.style.display = hide ? 'none' : '';
+        // 只在变化时写 display，反复写会逼排版闪烁
+        var wantDisplay = hide ? 'none' : '';
+        if (info.card.style.display !== wantDisplay) {
+          info.card.style.display = wantDisplay;
+        }
         if (hide) blockedCount++;
         else {
           forceThumbs(info.card);
@@ -1239,6 +1364,7 @@
         }
       });
     });
+    safe(function () { hideCellsOfHiddenCards(infos); });
     safe(function () { collapseEmptySections(infos); });
     updateFloatBtn();
   }
@@ -1328,6 +1454,7 @@
       'padding:9px 16px;font:13px sans-serif;display:flex;gap:12px;align-items:center;' +
       'max-width:88vw;box-shadow:0 8px 30px rgba(0,0,0,.6)');
     t.id = 'phdl-toast';
+    t.dataset.phdlOwn = '1';
     t.appendChild(el('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text));
     if (undoFn) {
       var u = el('button', 'background:#ff9000;color:#000;border:0;border-radius:99px;' +
@@ -1350,6 +1477,7 @@
   function openPanel(nodes) {
     closePanel();
     panel = el('div', PANEL_CSS);
+    panel.dataset.phdlOwn = '1';
     nodes.forEach(function (n) { panel.appendChild(n); });
     document.body.appendChild(panel);
     return panel;
@@ -1685,11 +1813,13 @@
   /* ---------- 悬浮按钮 ---------- */
   var floatBtn = null, authorBtn = null;
   function mkFloat(text, bottom, fn) {
+    // 悬浮按钮是自己的节点，MutationObserver 要认得，别自己触发自己
     var b = el('button',
       'position:fixed;right:14px;bottom:' + bottom + 'px;z-index:2147483645;' +
       'background:#ff9000;color:#000;border:0;border-radius:99px;padding:11px 18px;' +
       'font:800 14px sans-serif;cursor:pointer;box-shadow:0 8px 26px rgba(0,0,0,.55)', text);
     b.onclick = fn;
+    b.dataset.phdlOwn = '1';
     document.body.appendChild(b);
     return b;
   }
@@ -1729,19 +1859,48 @@
   /* ---------- 启动 ---------- */
   var applyTimer = null;
   function scheduleApply() {
-    if (applyTimer) return;
-    applyTimer = setTimeout(function () { applyTimer = null; safe(applyBlocking); }, 250);
+    // 防抖合并：网站滚动/广告轮换时 DOM 一直变，旧版每 250ms 全页
+    // 重判一次（扫全部 div/span/a + 逐卡量尺寸），就是画面闪+卡
+    if (applyTimer) clearTimeout(applyTimer);
+    applyTimer = setTimeout(function () {
+      applyTimer = null; safe(applyBlocking);
+    }, 600);
+  }
+  function isOwnNode(n) {
+    if (!n || n.nodeType !== 1) return true;
+    if (n.dataset && n.dataset.phdlOwn) return true;
+    return !!(n.closest && n.closest('[data-phdl-own]'));
+  }
+  function mutationRelevant(muts) {
+    for (var i = 0; i < muts.length; i++) {
+      var nodes = [];
+      Array.prototype.forEach.call(muts[i].addedNodes, function (n) {
+        nodes.push(n);
+      });
+      for (var j = 0; j < nodes.length; j++) {
+        var n = nodes[j];
+        if (isOwnNode(n)) continue;
+        if (n.matches && n.matches('a[href*="viewkey="], iframe, video')) {
+          return true;
+        }
+        if (n.querySelector && n.querySelector(
+            'a[href*="viewkey="], iframe, video, a[href*="/shorties/"]')) {
+          return true;
+        }
+        var t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/^(短片|shorties|shorts)$/i.test(t) || /^Ad\s*[-·]/i.test(t) ||
+            t === '去广告') return true;
+      }
+    }
+    return false;
   }
   function start() {
     safe(applyBlocking);
     setTimeout(function () { safe(function () { fetchAllCategories(false); }); }, 1500);
     var mo = new MutationObserver(function (muts) {
-      var ours = muts.every(function (m) {
-        return m.target && m.target.closest &&
-          m.target.closest('.phdl-bar, .phdl-badge, #phdl-toast') ||
-          (m.target && m.target.id === 'phdl-toast');
-      });
-      if (!ours) scheduleApply();
+      // 只对真正新增了视频卡片/广告/短片的变动重判；自己插入的
+      // 封面条/按钮/面板不算，免得自己触发自己、越跑越闪
+      if (mutationRelevant(muts)) scheduleApply();
     });
     mo.observe(document.body, { childList: true, subtree: true });
     setInterval(function () { safe(updateFloatBtn); }, 2500);
