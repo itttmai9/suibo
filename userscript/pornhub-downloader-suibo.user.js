@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pornhub 增强
 // @namespace    local.pornhub.downloader
-// @version      0.2.8
+// @version      0.2.9
 // @description  作者批量只下他上传的（不含标记/出演）；批量/单个下载转随播；分类全量自动识别/作者屏蔽、单视频屏蔽、隐藏作者、待下标记；跨站多重重复检测（强命中隐藏、疑似橙标）；广告屏蔽、短片/VR/付费开关、关键词过滤；设置导入导出
 // @author       itttmai
 // @match        *://*.pornhub.com/*
@@ -91,6 +91,10 @@
   }
   function saveBlockedVideos() { save('phdl_blocked_videos', blockedVideos); }
   var doneSet = new Set((load('phdl_done_all', []) || []).map(String));
+  // 本次页面已转到随播的（只记内存不存盘）：随播真收下后下次打开
+  // 靠已下载名单同步认；没收下（被误跳过）刷新后还能重下，
+  // 不会像以前那样一转就永久记成已下载。
+  var sessionDone = new Set();
   var catNames = load('phdl_catnames', {}) || {};
   var catCache = load('phdl_video_cats', {}) || {};
   /* 内置常见分类兜底（编号为官网 /video?c= 编号）；全量靠运行时拉官网补齐 */
@@ -375,7 +379,25 @@
       items: norm, byId: byId, byAuthorTitle: byAuthorTitle, byTitle: byTitle,
       tokenIndex: tokenIndex, sizeItems: sizeItems, hashItems: hashItems
     };
+    pruneFalseDone(suiboDoneCache);
     return suiboDoneCache;
+  }
+  // 一次性清理误记的已下载：旧版随播把 Pornhub 链接问号后的
+  // viewkey 砍掉查重，批量 64 个只收 1 个、跳过 63 个，但脚本
+  // 转出时已把 64 个全记进 phdl_done_all，之后再下也被脚本跳过。
+  // 随播名单在手时，只留名单里真有的编号，其余误记清掉；
+  // 名单为空（可能还没同步好）先不清，下次打开再清。
+  var pruneTried = false;
+  function pruneFalseDone(done) {
+    if (pruneTried || !done.items.length) return;
+    pruneTried = true;
+    if (load('phdl_done_pruned_v029', 0)) return;
+    var before = doneSet.size;
+    doneSet = new Set(Array.from(doneSet).filter(function (k) {
+      return done.byId.has(String(k).toLowerCase());
+    }));
+    if (doneSet.size !== before) saveDone();
+    save('phdl_done_pruned_v029', 1);
   }
 
   function durationClose(a, b) { // ±3 秒或 1%
@@ -413,6 +435,7 @@
   function dupVerdict(info) {
     var key = String(info.key || '');
     if (key && doneSet.has(key)) return { level: 'strong', reason: '本地已下载记录' };
+    if (key && sessionDone.has(key)) return { level: 'strong', reason: '刚转到随播' };
     var done = suiboDone();
     if (!done.items.length) return { level: '' };
     var titleNorm = normText(info.title);
@@ -1568,8 +1591,13 @@
       return;
     }
     items = kept;
-    items.forEach(function (it) { doneSet.add(String(it.id)); });
-    saveDone();
+    // 在随播里跑时不提前记已下载：随播真收下后靠名单同步认，
+    // 被跳过的刷新后还能重下。外部浏览器没名单同步，才照旧记。
+    items.forEach(function (it) { sessionDone.add(String(it.id)); });
+    if (!suiboDoneRaw) {
+      items.forEach(function (it) { doneSet.add(String(it.id)); });
+      saveDone();
+    }
     var chunks = [];
     for (var i = 0; i < items.length; i += 100) chunks.push(items.slice(i, i + 100));
     var sendChunk = function (idx) {
