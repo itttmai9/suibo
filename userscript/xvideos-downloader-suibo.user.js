@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         XVideos 增强
 // @namespace    local.xvideos.downloader
-// @version      3.9.77
-// @description  批量/单个下载转随播；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
+// @version      3.9.78
+// @description  批量/单个下载转随播（批量可忽略几年前的旧视频）；分类/作者屏蔽、隐藏作者、RED/顶栏/菜单屏蔽；标签翻译；封面预览、已下载同步/待下标记、收藏作者；设置导入导出
 // @author       itttmai
 // @match        *://*.xvideos.com/*
 // @match        *://xvideos.com/*
@@ -3598,7 +3598,7 @@
     return 0;
   }
   function parseAgeDays(block, cachedText) {
-    var text = cachedText || block.textContent || '';
+    var text = cachedText || (block && block.textContent) || '';
     var m = text.match(/(\d+)\s*(分钟|小时|天|周|个月|年)前/);
     if (m) {
       var n = parseInt(m[1], 10);
@@ -5755,6 +5755,13 @@
           (stats.otherTotal && stats.otherTotal > main.videos.length);
         if (!needMerge) return finish();
         return fetchSort(otherSort, text).then(function (other) {
+          var otherById = {};
+          other.videos.forEach(function (v) { otherById[v.id] = v; });
+          main.videos.forEach(function (v) {
+            if (!v.uploaded && otherById[v.id] && otherById[v.id].uploaded) {
+              v.uploaded = otherById[v.id].uploaded;
+            }
+          });
           var have = new Set(main.videos.map(function (v) { return v.id; }));
           var missing = other.videos.filter(function (v) { return !have.has(v.id); });
           stats.merged = missing.length;
@@ -5827,7 +5834,12 @@
             url: normalizeVideoUrl(href),
             title: a.getAttribute('title') || (img && img.getAttribute('alt')) || '',
             thumb: thumb ? safeThumbUrl(thumb, nextUrl) : '',
-            duration: durEl ? durEl.textContent.trim() : ''
+            duration: durEl ? durEl.textContent.trim() : '',
+            uploaded: (function () {
+              var m = block ? (block.textContent || '').match(
+                /(\d+\s*(?:分钟|小时|天|周|个月|年)前|\d+\s*(?:minute|hour|day|week|month|year)s?\s+ago)/i) : null;
+              return m ? m[1] : '';
+            })()
           });
           added++;
         });
@@ -6076,6 +6088,38 @@
       if (doneSet.has(String(v.id)) && v.pageId) backfill.push(v.pageId);
     });
     if (backfill.length) markDownloaded(backfill);
+    // 热门排序接口不给发布时间：拿最新发布排序的扫描缓存把时间补上，
+    // 「忽略几年前的」在热门排序下也能判；补不到的没法判，不误伤
+    try {
+      var newCache = loadScanCache('new', true);
+      if (newCache && Array.isArray(newCache.videos)) {
+        var uploadedById = {};
+        newCache.videos.forEach(function (v) {
+          if (v && v.id != null && v.uploaded) uploadedById[String(v.id)] = v.uploaded;
+        });
+        allVideos.forEach(function (v) {
+          if (!v.uploaded && uploadedById[String(v.id)]) {
+            v.uploaded = uploadedById[String(v.id)];
+          }
+        });
+      }
+    } catch (e) {}
+    // 忽略几年前的视频：年数自己填、记住；0 = 不忽略。
+    // 批量勾选（默认勾/全选/反选/编号段/只选最近/只选没下过）都跳过太旧的，
+    // 手动单勾不受影响，想下哪个旧的自己勾上就行
+    var ignoreYears = 0;
+    try {
+      var parsedIgnore = parseFloat(localStorage.getItem('xvdl_ignore_years') || '0');
+      if (parsedIgnore > 0) ignoreYears = Math.min(50, parsedIgnore);
+    } catch (e) {}
+    var videoAgeDays = function (v) {
+      return v && v.uploaded ? parseAgeDays(null, String(v.uploaded)) : -1;
+    };
+    var isTooOld = function (v) {
+      if (!(ignoreYears > 0)) return false;
+      var days = videoAgeDays(v);
+      return days >= 0 && days >= ignoreYears * 365;
+    };
     var selKey = 'xvdl_sel_' + (author ? author.slug.toLowerCase() : 'single');
     var selected = new Set();
     var restored = false;
@@ -6101,8 +6145,12 @@
             seenSelectionIds = new Set(saved.seen.map(String));
           }
           var valid = new Set(allVideos.map(function (v) { return String(v.id); }));
+          var byId = {};
+          allVideos.forEach(function (v) { byId[String(v.id)] = v; });
           savedList.forEach(function (id) {
-            if (valid.has(String(id))) selected.add(String(id));
+            if (valid.has(String(id)) && !isTooOld(byId[String(id)])) {
+              selected.add(String(id));
+            }
           });
           restored = selected.size > 0;
         }
@@ -6144,11 +6192,13 @@
     if (!hasSavedSelection) {
       // 从没记过才默认勾上没下过的（记过哪怕是空的也照记的来，不许变全选）（被屏蔽的默认不勾）；全都下过就全勾上
       allVideos.forEach(function (v) {
-        if (!videoDone(v, doneSet) && !effectivelyBlocked(v)) selected.add(v.id);
+        if (!videoDone(v, doneSet) && !effectivelyBlocked(v) && !isTooOld(v)) {
+          selected.add(v.id);
+        }
       });
       if (!selected.size) {
         allVideos.forEach(function (v) {
-          if (!effectivelyBlocked(v)) selected.add(v.id);
+          if (!effectivelyBlocked(v) && !isTooOld(v)) selected.add(v.id);
         });
       }
     } else if (seenSelectionIds) {
@@ -6156,7 +6206,7 @@
       // 上次见过但没勾的是用户取消的，不许重新勾回来
       allVideos.forEach(function (v) {
         if (!seenSelectionIds.has(String(v.id)) &&
-            !videoDone(v, doneSet) && !effectivelyBlocked(v)) {
+            !videoDone(v, doneSet) && !effectivelyBlocked(v) && !isTooOld(v)) {
           selected.add(v.id);
         }
       });
@@ -6194,6 +6244,12 @@
     }
     if (blockedInList > 0) {
       noteTexts.push(blockedInList + ' 个被屏蔽/重复默认不勾');
+    }
+    if (ignoreYears > 0) {
+      var tooOldCount = allVideos.filter(isTooOld).length;
+      if (tooOldCount > 0) {
+        noteTexts.push(tooOldCount + ' 个是 ' + ignoreYears + ' 年前的，已忽略');
+      }
     }
     if (noteTexts.length) {
       var noteSpan = el('span', 'font-size:12px;font-weight:400;color:#8fa3bf;margin-left:6px',
@@ -6240,18 +6296,20 @@
     // 快捷选择（只作用于当前搜出来/看得见的）
     var SMALL = BTN + ';padding:8px 6px;font-size:13px';
     moreNodes.push(btnRow([
-      mkBtn('全选', SMALL, function () { applyToVisible(function (v) { if (!effectivelyBlocked(v)) selected.add(v.id); }); }),
+      mkBtn('全选', SMALL, function () { applyToVisible(function (v) { if (!effectivelyBlocked(v) && !isTooOld(v)) selected.add(v.id); }); }),
       mkBtn('清空', SMALL, function () { applyToVisible(function (v) { selected.delete(v.id); }); }),
       mkBtn('反选', SMALL, function () {
         applyToVisible(function (v) {
           if (selected.has(v.id)) selected.delete(v.id);
-          else if (!effectivelyBlocked(v)) selected.add(v.id);
+          else if (!effectivelyBlocked(v) && !isTooOld(v)) selected.add(v.id);
         });
       }),
       mkBtn('只选没下过的', SMALL, function () {
         selected.clear();
         allVideos.forEach(function (v) {
-          if (!videoDone(v, doneSet) && !effectivelyBlocked(v)) selected.add(v.id);
+          if (!videoDone(v, doneSet) && !effectivelyBlocked(v) && !isTooOld(v)) {
+            selected.add(v.id);
+          }
         });
         refresh();
       })
@@ -6274,7 +6332,9 @@
       var b = parseInt(toInput.value, 10) || allVideos.length;
       if (a > b) { var t = a; a = b; b = t; }
       allVideos.forEach(function (v, i) {
-        if (i + 1 >= a && i + 1 <= b && !effectivelyBlocked(v)) selected.add(v.id);
+        if (i + 1 >= a && i + 1 <= b && !effectivelyBlocked(v) && !isTooOld(v)) {
+          selected.add(v.id);
+        }
       });
       refresh();
     }));
@@ -6303,12 +6363,50 @@
       var picked = 0;
       for (var i = 0; i < allVideos.length && picked < n; i++) {
         var v = allVideos[i];
-        if (videoDone(v, doneSet) || effectivelyBlocked(v)) continue;
+        if (videoDone(v, doneSet) || effectivelyBlocked(v) || isTooOld(v)) continue;
         selected.add(v.id);
         picked++;
       }
       refresh();
     }));
+
+    // 忽略几年前的：填年数点应用，太旧的立刻取消勾选，之后批量勾选也跳过；
+    // 填 0 应用就是关掉。手动单勾旧的仍然可以
+    var ignoreRow = el('div', 'display:flex;align-items:center;gap:6px;font-size:13px');
+    var ignoreInput = el('input', numCss);
+    ignoreInput.type = 'number';
+    ignoreInput.min = '0';
+    ignoreInput.max = '50';
+    ignoreInput.step = '1';
+    ignoreInput.value = String(ignoreYears > 0 ? ignoreYears : 3);
+    ignoreInput.title = '填 0 表示不忽略';
+    var applyIgnore = function () {
+      var y = parseFloat(ignoreInput.value);
+      if (!(y >= 0)) y = 0;
+      if (y > 50) y = 50;
+      ignoreYears = y;
+      try { localStorage.setItem('xvdl_ignore_years', String(y)); } catch (e) {}
+      var removed = 0;
+      var ignored = 0;
+      allVideos.forEach(function (v) {
+        if (isTooOld(v)) {
+          ignored++;
+          if (selected.delete(v.id)) removed++;
+        }
+      });
+      refresh();
+      showToast(y > 0
+        ? '已忽略 ' + y + ' 年前的 ' + ignored + ' 个' +
+          (removed ? '（取消勾选 ' + removed + ' 个）' : '')
+        : '已关掉忽略旧视频');
+    };
+    ignoreInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') applyIgnore();
+    });
+    ignoreRow.appendChild(el('span', '', '忽略'));
+    ignoreRow.appendChild(ignoreInput);
+    ignoreRow.appendChild(el('span', '', '年前的'));
+    ignoreRow.appendChild(mkBtn('应用忽略', SMALL + ';flex:1', applyIgnore));
 
     // 视频列表
     // C 卡片折叠式（用户 2027-01-02 选定）：双列封面卡片勾选，
@@ -6420,8 +6518,10 @@
         // 每卡预估大小：时长 × 当前清晰度码率，换清晰度马上变
         var mins = durationMinutes(v.duration);
         var est = estimateSizeText(mins, q);
+        var oldTag = isTooOld(v) ? '已忽略' : '';
         r.metaEl.textContent = r.metaBase +
-          (est ? (r.metaBase ? ' · ' : '') + est : '');
+          (oldTag ? (r.metaBase ? ' · ' : '') + oldTag : '') +
+          (est ? ((r.metaBase || oldTag) ? ' · ' : '') + est : '');
         if (selected.has(v.id)) {
           totalMin += mins;
           if (!(mins > 0)) unknownDur++;
@@ -6438,8 +6538,19 @@
       if (unknownDur > 0) {
         sizeText += '（另有 ' + unknownDur + ' 个没时长，没算进去）';
       }
+      var ignoreText = '';
+      if (ignoreYears > 0) {
+        var ignoredNow = 0;
+        var unknownAge = 0;
+        allVideos.forEach(function (v) {
+          if (isTooOld(v)) ignoredNow++;
+          else if (videoAgeDays(v) < 0) unknownAge++;
+        });
+        ignoreText = '；忽略 ' + ignoreYears + ' 年前的 ' + ignoredNow + ' 个' +
+          (unknownAge > 0 ? '（另有 ' + unknownAge + ' 个没时间，没法判）' : '');
+      }
       countLine.textContent = '已选 ' + selected.size + ' / ' + allVideos.length +
-        ' 个' + durText + sizeText;
+        ' 个' + durText + sizeText + ignoreText;
       saveSelection();
     }
     list.addEventListener('change', function (e) {
@@ -6528,13 +6639,13 @@
     moreRow.style.marginTop = '0';
 
     // 布局规则（写死，以后加功能照此办）：面板固定三段——
-    // 顶部控制区（标题/排序/清晰度/只选最近，紧凑行）、中间列表（flex 占满，
+    // 顶部控制区（标题/排序/清晰度/只选最近/忽略旧视频，紧凑行）、中间列表（flex 占满，
     // 保底 35vh 见 fitPanel）、底部统计+下载+更多/收起。
     // 新增控件只能进顶部紧凑行或「更多」抽屉，禁止往面板里平铺新行挤列表。
     var topBox = el('div', 'flex:0 0 auto;' +
       'display:flex;flex-direction:column;gap:5px');
     topBox.dataset.xvTop = '1';
-    [head, sortRow, qualityEl, recentRow].forEach(function (n) { topBox.appendChild(n); });
+    [head, sortRow, qualityEl, recentRow, ignoreRow].forEach(function (n) { topBox.appendChild(n); });
     var bottomBox = el('div', 'flex:0 0 auto;display:flex;flex-direction:column;gap:5px;margin-top:6px');
     [countLine, dlRow, moreRow].forEach(function (n) { bottomBox.appendChild(n); });
     var nodes = [topBox, list, bottomBox, moreBox];
